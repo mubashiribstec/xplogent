@@ -347,6 +347,61 @@ time.
 In Voice Agent and realtime modes, Deepgram or OpenAI stop the reply as soon as the caller
 speaks.
 
+## Standalone campaigns (an uploaded list, no CRM)
+
+A campaign can call your own list instead of a CRM vacancy. In **Campaigns → New campaign →
+Upload a list (Excel / CSV)**, set:
+- a name;
+- the line;
+- why you may call these people (consent basis);
+- the number to put interested people through to: an extension (`201`), a FreePBX queue
+  (`600`) or a `+number`;
+- a short outreach script.
+
+Then upload the file on the campaign's card and switch the campaign on.
+
+**The file** (.xlsx or .csv, up to 5 MB and 10,000 rows):
+- **Columns:** the first row names them. **Name** and **Phone** are required; **Number** or
+  **Mobile** work for Phone. Other columns are kept as notes for each person.
+- **UK numbers:** `07700 900123`, `+44 7700 900123`, `0044…`, and `7700900123` from a cell that
+  lost its 0 all become `+447700900123`.
+- **Other numbers:** international `+…` numbers pass through, and so do short PBX extensions
+  (2–6 digits).
+- **Refused:** emergency numbers and anything else.
+- **The result:** shows how many were added, how many duplicates were skipped (in the file, or
+  already in the campaign), and the rows with a bad number (row number and reason).
+
+**The calls** are short outreach calls of 4–6 sentences in all:
+1. The agent checks it's the right person (by first name).
+2. It says why it's calling, from your script.
+3. It asks the script's questions.
+
+Then it acts on the answer:
+- **Interested:** put through to the campaign's transfer number.
+- **Wants a call back:** a time is agreed and booked **for a recruiter**.
+- **Not interested:** a polite end.
+
+The agent has no job data in this mode. It never states pay, hours, the employer or a start
+date, and promises nothing. A job question is put through to a colleague. A general question
+about the company may be answered from the knowledge base.
+
+**Retries:** no answer, busy and voicemail are tried again with the campaign's retry policy, but
+never more than **twice in one calendar day** per person (calling-hours time zone). A third try
+waits until the next day.
+
+**Recruiter callbacks** appear in Calls → Overview → **Callbacks** as "recruiter (dial yourself)",
+with the name, number, agreed time and a note. The AI never dials them. Ring the person from your
+own phone, then press **Mark called**.
+
+**Nothing goes to the CRM**, whether the CRM link is on or off:
+- no lookup and no dial lock;
+- no call summary, no unanswered-dial log and no interrupted-call note;
+- calls from an uploaded list can't be resent to the CRM.
+
+The local do-not-call list, TPS screening, calling hours, cost caps and the AI disclosure all
+still apply. Everything (calls, transcripts, outcomes, callbacks) stays in Xplogent: Campaigns,
+the CDR Report, and Calls.
+
 ## CDR Report (call history)
 
 **CDR Report** in the Phone agent menu lists every call the AI made or answered, inbound and

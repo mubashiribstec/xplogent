@@ -289,6 +289,11 @@ _MIGRATIONS = [
     ("skills", "trigger", "TEXT DEFAULT ''"),   # when to use this skill
     ("skills", "source", "TEXT DEFAULT ''"),    # learned | installed | pack id
     ("calls", "test", "INTEGER DEFAULT 0"),     # test calls: not counted, no contact updates
+    ("campaigns", "source", "TEXT DEFAULT 'crm'"),     # crm (a vacancy's CRM candidates) | upload (a list)
+    ("campaigns", "script", "TEXT DEFAULT ''"),        # upload campaigns: the owner's outreach script
+    ("campaigns", "transfer_to", "TEXT DEFAULT ''"),   # who an interested person is put through to
+    ("scheduled_callbacks", "who", "TEXT DEFAULT 'ai'"),   # ai (dialled for us) | recruiter (a person dials)
+    ("scheduled_callbacks", "name", "TEXT DEFAULT ''"),
     ("calls", "caller_name", "TEXT DEFAULT ''"),  # CDR: who it was (record, CRM, or the name they gave)
     ("calls", "end_reason", "TEXT DEFAULT ''"),   # CDR: how it ended (caller hung up, agent ended, no answer…)
     ("calls", "transport", "TEXT DEFAULT ''"),  # telnyx | sip | browser
@@ -1058,20 +1063,23 @@ class Store:
 
     # -- exact-time callbacks the AI itself will make (voip/callbacks.py) --------------
     def add_scheduled_callback(self, call_id: int, phone: str, at: float, *, via: str = "",
-                               spoken: str = "", note: str = "", brief: dict[str, Any] | None = None) -> int:
+                               spoken: str = "", note: str = "", brief: dict[str, Any] | None = None,
+                               who: str = "ai", name: str = "") -> int:
         now = time.time()
         # One pending callback per number: a newer agreement replaces the older one.
         self._write("UPDATE scheduled_callbacks SET status='replaced', updated_at=? "
                     "WHERE phone=? AND status='pending'", (now, phone))
         cur = self._write(
-            "INSERT INTO scheduled_callbacks (call_id, phone, via, at, spoken, note, brief, status, "
-            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,'pending',?,?)",
-            (call_id, phone, via, at, spoken, note, json.dumps(brief or {}, default=str), now, now))
+            "INSERT INTO scheduled_callbacks (call_id, phone, via, at, spoken, note, brief, status, who, name, "
+            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,'pending',?,?,?,?)",
+            (call_id, phone, via, at, spoken, note, json.dumps(brief or {}, default=str),
+             "recruiter" if who == "recruiter" else "ai", name[:120], now, now))
         return int(cur.lastrowid)
 
     def due_callbacks(self, now: float, limit: int = 10) -> list[dict[str, Any]]:
+        # Only the AI's own callbacks: one booked for a recruiter is dialled by a person, never by us.
         rows = self._query("SELECT * FROM scheduled_callbacks WHERE status='pending' AND at<=? "
-                           "ORDER BY at LIMIT ?", (now, limit))
+                           "AND COALESCE(who, 'ai')='ai' ORDER BY at LIMIT ?", (now, limit))
         return [self._callback_row(r) for r in rows]
 
     def list_callbacks(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -1121,7 +1129,8 @@ class Store:
     _CAMPAIGN_JSON = ("sale", "retry_policy", "cold_signoff")
     _CAMPAIGN_FIELDS = ("name", "sale_id", "sale", "template", "line", "enabled", "max_concurrent",
                         "calls_per_min", "radius_km", "retry_policy", "daily_cost_cap", "per_call_cost_cap",
-                        "max_call_seconds", "consent_basis", "cold_signoff", "paused_reason")
+                        "max_call_seconds", "consent_basis", "cold_signoff", "paused_reason",
+                        "source", "script", "transfer_to")
 
     def _campaign_row(self, row: Any) -> dict[str, Any]:
         d = dict(row)
@@ -1181,6 +1190,17 @@ class Store:
         rows = self._query("SELECT * FROM campaign_items WHERE campaign_id=? AND state IN ('queued','retry_wait') "
                            "AND next_at<=? ORDER BY next_at, id LIMIT ?", (campaign_id, now, limit))
         return [self._item_row(r) for r in rows]
+
+    def campaign_phones(self, campaign_id: int) -> set[str]:
+        """Every number already in this campaign (an upload adds no number twice)."""
+        return {str(r[0]) for r in self._query("SELECT phone FROM campaign_items WHERE campaign_id=?", (campaign_id,))}
+
+    def item_dials_since(self, item_id: int, since: float) -> int:
+        """Dials of this campaign item since ``since`` (unanswered dials are logged as calls too)."""
+        rows = self._query("SELECT COUNT(*) FROM calls WHERE started_at>=? AND json_extract("
+                           "CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, '$.campaign_item_id')=?",
+                           (since, int(item_id)))
+        return int(rows[0][0])
 
     def get_item(self, item_id: int) -> dict[str, Any] | None:
         rows = self._query("SELECT * FROM campaign_items WHERE id=?", (item_id,))

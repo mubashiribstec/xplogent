@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from typing import Any
 
 from xplogent.core.config import Config, data_dir, load_config
@@ -417,19 +418,27 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
     dtmf_on = bool(dtmf_cfg.get("enabled", True))
     if dtmf_on:
         session_kw.setdefault("dtmf_keys", dtmf_cfg.get("keys") or {})
+    # A call from an uploaded list (standalone campaign): the campaign's own script and transfer
+    # number, short to-the-point rules, no required fields, nothing from or to the CRM.
+    outreach = is_outbound(info) and brief.get("source") == "upload"
+    transfer_target = str(brief.get("transfer_to") or "") if outreach else ""
     can_transfer = transfer is not None and bool(
-        resolve_transfer_number(v, transport=str(info.get("transport", ""))))
+        resolve_transfer_number(v, transfer_target, transport=str(info.get("transport", ""))))
     variables = call_variables(v, info, contact, customer)
-    template = get_template(v.get("template"))
+    template = None if outreach else get_template(v.get("template"))
     if template and template["direction"] != ("outbound" if is_outbound(info) else "inbound"):
         # An outbound screener's script must never greet an inbound caller
         # ("is that {{candidate_name}}?"), nor the other way round.
         template = None
     trained = load_playbook()
     # A template's script leads; what the training calls taught is added to it, never dropped.
-    playbook_text, training_text = (template["playbook"], trained) if template else (trained, "")
+    if outreach:
+        playbook_text, training_text = str(brief.get("campaign_script") or ""), trained
+    else:
+        playbook_text, training_text = (template["playbook"], trained) if template else (trained, "")
     field_configs = list(template["fields"]) if template else []
-    field_configs += list(v.get("fields") or [])
+    if not outreach:                      # required fields would hold a 4–6 sentence call open
+        field_configs += list(v.get("fields") or [])
     brain = CallBrain(provider, persona=render_template(persona, variables),
                       playbook=render_template(playbook_text, variables),
                       training=render_template(training_text, variables) if training_text else "",
@@ -438,6 +447,7 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
                       can_send_dtmf=send_dtmf is not None and dtmf_on, brief=brief)
     from xplogent.voip import callbacks as cb
 
+    brain.outreach = outreach
     brain.context_query = call_context_query(v, brief, contact)
     start_name = str((contact or {}).get("name") or ((brief.get("candidate") or {}).get("name")) or "")
     if start_name:
@@ -645,8 +655,8 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
 
     def _deliver(result: dict[str, Any]) -> dict[str, Any]:
         # Post-call CRM push (Part 3a): fire-and-forget, retried in crm.deliver;
-        # a CRM outage never blocks or loses the call record.
-        if crm_enabled(cfg):
+        # a CRM outage never blocks or loses the call record. Never for an uploaded list.
+        if crm_enabled(cfg) and not ((call.get("brief") or {}).get("no_crm")):
             from xplogent.voip.crm import queue_summary
 
             payload = build_payload(cfg, store, call_id, result, brain, session)
@@ -673,6 +683,20 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
         brief["callback_note"] = f"They asked us to call back {st.callback}." + (f" ({note[:200]})" if note else "")
         store.add_scheduled_callback(call_id, contact_phone, datetime.fromisoformat(st.callback_at).timestamp(),
                                      via=via, spoken=st.callback, note=note[:300], brief=brief)
+    if st.callback_who == "recruiter" and st.callback and not call.get("test") and contact_phone:
+        # A person must ring them: the callback list is the hand-over (we never dial these).
+        from datetime import datetime
+
+        via = "extension" if call.get("line") == "extension" else (
+            "sip" if call.get("transport") == "sip" else "telnyx")
+        at = datetime.fromisoformat(st.callback_at).timestamp() if st.callback_at else time.time()
+        who_name = str(call.get("caller_name") or call.get("contact_name")
+                       or ((call.get("brief") or {}).get("candidate") or {}).get("name") or "")
+        store.add_scheduled_callback(call_id, contact_phone, at, via=via, spoken=st.callback,
+                                     note=(st.callback_note or st.summary or "")[:300],
+                                     brief={k: val for k, val in (call.get("brief") or {}).items()
+                                            if k not in _LOCK_KEYS},
+                                     who="recruiter", name=who_name)
     if call.get("test"):        # a test call never changes customer records
         return _deliver({"call_id": call_id, "outcome": outcome, "cost": cost, "test": True,
                          "fields": fields_report, "latency_ms": session.latencies_ms})
@@ -760,7 +784,7 @@ def recover_interrupted_calls(cfg: Config | None = None, live_ids: set[int] | No
         ids = store.recover_interrupted_calls(live_ids or set())
         for call_id in ids:
             call = store.get_call(call_id) or {}
-            if crm_enabled(cfg) and not call.get("test"):
+            if crm_enabled(cfg) and not call.get("test") and not (call.get("brief") or {}).get("no_crm"):
                 from xplogent.voip.crm import queue_summary
 
                 payload = build_payload(cfg, store, call_id, {"outcome": "interrupted"})
@@ -839,7 +863,7 @@ class VoipService:
             brief = {k: val for k, val in brief.items() if k not in _LOCK_KEYS}
         if brief:                        # campaign call: the vacancy and the candidate (CRM v2)
             meta["brief"] = brief
-        if not test:
+        if not test and not (brief or {}).get("no_crm"):    # an uploaded list never touches the CRM
             from xplogent.voip import crm
 
             if crm.lookup_enabled(cfg):

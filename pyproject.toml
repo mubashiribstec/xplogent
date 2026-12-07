@@ -39,6 +39,7 @@ voip = [
     "faster-whisper>=1.0",
     "av>=11,<19",   # faster-whisper 1.2 calls av.open(metadata_errors=...), which PyAV 19 removed
     "audioop-lts>=0.2; python_version >= '3.13'",
+    "openpyxl>=3.1",   # campaign contact lists uploaded as Excel (.xlsx)
 ]
 # RAG over documents (PDF support; text/markdown/code work without this)
 rag = [

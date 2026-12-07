@@ -1,4 +1,6 @@
-"""Campaigns: the automatic dialler for one vacancy's candidates (CRM API v2).
+"""Campaigns: the automatic dialler for one vacancy's candidates (CRM API v2), or for a list
+of names and numbers uploaded as Excel / CSV (``source: upload``: no CRM at all, see
+:meth:`Dialler._dial_upload_item`).
 
 Every few seconds :meth:`Dialler.tick` looks at each switched-on campaign and dials only
 when **all** of these hold:
@@ -77,7 +79,7 @@ def log_unanswered_call(cfg: Config, phone: str, brief: dict[str, Any], reason: 
         store.end_call(call_id, outcome=outcome, summary=f"Not answered ({reason[:120]})")
         store.set_call_cdr(call_id, caller_name=str((brief.get("candidate") or {}).get("name") or ""),
                            end_reason=f"not answered: {reason[:150]}")
-        if crm.crm_enabled(cfg):
+        if crm.crm_enabled(cfg) and not brief.get("no_crm"):
             payload = crm.build_payload(cfg, store, call_id, {"outcome": outcome})
             crm.queue_summary(cfg, store, call_id, payload)
     return call_id, outcome
@@ -104,9 +106,18 @@ def policy(campaign: dict[str, Any]) -> dict[str, Any]:
     return p
 
 
+def is_upload(campaign: dict[str, Any]) -> bool:
+    """A standalone campaign: its own uploaded list, no vacancy, nothing to or from the CRM."""
+    return str(campaign.get("source") or "crm") == "upload"
+
+
+UPLOAD_DIALS_PER_DAY = 2                   # an uploaded contact is rung at most twice a day
+
+
 def enable_problem(cfg: Config, campaign: dict[str, Any]) -> str:
     """Why this campaign can't be switched on ("" = it can)."""
-    if not campaign.get("sale_id"):
+    upload = is_upload(campaign)
+    if not upload and not campaign.get("sale_id"):
         return "pick a vacancy first"
     if campaign.get("line") not in LINES:
         return "pick the phone line the campaign calls on"
@@ -117,6 +128,18 @@ def enable_problem(cfg: Config, campaign: dict[str, Any]) -> str:
         return "cold calling needs an admin's legal sign-off first"
     if compliance.required(cfg, consent) and not compliance.configured(cfg):
         return "this campaign must be TPS-screened: set up TPS screening (Campaigns → TPS screening) first"
+    if upload:
+        target = str(campaign.get("transfer_to") or "").strip()
+        if not target:
+            return "set the number to put interested people through to (an extension, queue or +number)"
+        if not target.startswith("+") and campaign.get("line") == "telnyx":
+            return "an extension or queue number only works on a SIP line: pick the SIP trunk or PBX extension line"
+        if campaign.get("id") is not None:
+            with Store(cfg.db_path) as store:
+                counts = store.item_counts(int(campaign["id"]))
+            if not counts.get("queued", 0) and not counts.get("retry_wait", 0):
+                return "upload a list of names and numbers first"
+        return ""
     if not crm.crm_enabled(cfg):
         return "the CRM link is off (Calls → Call agent → CRM)"
     return ""
@@ -190,7 +213,8 @@ class Dialler:
         while recent and now - recent[0] >= 60:
             recent.popleft()
         slots = min(int(c.get("max_concurrent") or 1) - in_flight, int(c.get("calls_per_min") or 1) - len(recent))
-        if counts.get("queued", 0) < REFILL_BELOW and now - self._refilled.get(c["id"], 0) >= REFILL_EVERY_S:
+        if (not is_upload(c) and counts.get("queued", 0) < REFILL_BELOW
+                and now - self._refilled.get(c["id"], 0) >= REFILL_EVERY_S):
             self._refilled[c["id"]] = now                   # at most every 5 minutes: spare the CRM
             await self.refill(cfg, c, now)
         if slots <= 0:
@@ -240,6 +264,8 @@ class Dialler:
         return "skipped"
 
     async def _dial_item(self, cfg: Config, c: dict[str, Any], item: dict[str, Any], now: float) -> str:
+        if is_upload(c):
+            return await self._dial_upload_item(cfg, c, item, now)
         phone = item["phone"]
         found = await crm.lookup(cfg, phone, direction="outbound", sale_id=c.get("sale_id"))
         if not found["ok"]:
@@ -304,12 +330,63 @@ class Dialler:
         with Store(cfg.db_path) as store:
             store.update_item(item_id, {"state": "queued", "attempts": max(0, attempt - 1),
                                         "skip_reason": f"line problem: {error[:120]}"})
-        await crm.dial_unlock(cfg, phone, lock_token)
+        if lock_token:                       # an uploaded contact has no CRM lock
+            await crm.dial_unlock(cfg, phone, lock_token)
         alerts.alert("campaign_line", f"Campaign '{c.get('name', '')}' can't dial: the {c.get('line', '')} line "
                                       f"refused the call ({error[:160]}). Check the line in Calls → Telephony; "
                                       "nobody's attempts were used up.")
 
     # -- results ---------------------------------------------------------------------
+    async def _dial_upload_item(self, cfg: Config, c: dict[str, Any], item: dict[str, Any], now: float) -> str:
+        """An uploaded contact: no CRM at all (no lookup, no dial lock). The local do-not-call
+        list and TPS still apply, and nobody is rung more than twice in a calendar day."""
+        phone = item["phone"]
+        v = cfg.voip or {}
+        tz, _ = hours._zone(v, None)
+        today = datetime.fromtimestamp(now, tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        with Store(cfg.db_path) as store:
+            if store.is_dnc(phone):
+                return self._skip(cfg, item, "do-not-call list")
+            if store.item_dials_since(item["id"], today.timestamp()) >= UPLOAD_DIALS_PER_DAY:
+                tomorrow = today + timedelta(days=1)
+                nxt = hours.next_allowed(v, None, tomorrow) or tomorrow
+                store.update_item(item["id"], {"state": "retry_wait", "next_at": nxt.timestamp(),
+                                               "skip_reason": f"rung {UPLOAD_DIALS_PER_DAY} times today: tomorrow"})
+                return "held"
+            if compliance.required(cfg, c.get("consent_basis") or "applied"):
+                tps = await compliance.screen(cfg, store, [phone])
+                if not tps["ok"]:
+                    alerts.alert("tps_unreachable", f"TPS screening failed, so campaign '{c['name']}' is not "
+                                                    f"dialling: {tps['error']}")
+                    return "stop"
+                if reg := compliance.registered(tps["results"].get(phone)):
+                    return self._skip(cfg, item, f"registered with {reg.upper()}")
+        p = policy(c)
+        attempt = int(item["attempts"]) + 1
+        brief = {**item["brief"], "source": "upload", "no_crm": True, "campaign_id": c["id"],
+                 "campaign_item_id": item["id"], "attempt": attempt, "final_attempt": attempt >= p["max_attempts"],
+                 "max_call_seconds": int(c.get("max_call_seconds") or 240),
+                 "per_call_cost_cap": float(c.get("per_call_cost_cap") or 0),
+                 "campaign_script": str(c.get("script") or ""), "transfer_to": str(c.get("transfer_to") or "")}
+        with Store(cfg.db_path) as store:
+            store.update_item(item["id"], {"state": "dialling", "attempts": attempt, "brief": brief,
+                                           "skip_reason": ""})
+        self._dials[c["id"]].append(now)
+        res = await self.service.dial(phone, cfg, via=c["line"], brief=brief)
+        if res.get("ok"):
+            return "dialled"
+        if res.get("hours") or res.get("cost_cap"):           # a rule changed in between: not an attempt
+            with Store(cfg.db_path) as store:
+                store.update_item(item["id"], {"state": "queued", "attempts": attempt - 1})
+            return "held"
+        if "do-not-call" in str(res.get("error")):
+            return self._skip(cfg, item, "do-not-call list")
+        if line_fault(str(res.get("error"))):
+            await self._line_fault(cfg, c, item["id"], attempt, phone, "", str(res.get("error")))
+            return "stop"
+        await self.record_unanswered(cfg, item["id"], str(res.get("error") or "dial failed"))
+        return "failed"
+
     async def record_unanswered(self, cfg: Config, item_id: int, reason: str) -> None:
         """A dial that never became a conversation: log it as a call (so the CRM hears about
         the attempt), then move the item on."""
@@ -348,6 +425,8 @@ class Dialler:
             else:
                 fields.update(state="done")
             store.update_item(item_id, fields)
+        if item["brief"].get("no_crm"):
+            return                                            # an uploaded contact: no CRM lock to release
         try:
             await crm.dial_unlock(cfg, item["phone"], str(item["brief"].get("lock_token") or ""))
         except Exception:  # noqa: BLE001 - the lock expires by itself

@@ -202,6 +202,24 @@ def _day(iso_date: str, hhmm: str = "") -> str:
     return d.strftime("%a %d %b %Y") + (f" at {hhmm[:5]}" if hhmm else "")
 
 
+OUTREACH_RULES = """OUTREACH CALL (a short call to someone on an uploaded list; you have NO job data):
+- The whole call is 4 to 6 of your sentences, your opening line included: one or two short
+  sentences per reply, no small talk, never repeat a question.
+- Once they confirm who they are, say why you are calling in one sentence (from the SCRIPT),
+  then ask the SCRIPT's questions one at a time, to the point.
+- Interested (yes, keen, wants to hear more): say you'll put them through to a colleague now,
+  then call transfer_to_human.
+- They want a call back: agree a day and time, call book_callback with who "recruiter", read the
+  time back, thank them and end_call.
+- Not interested: thank them, call log_outcome with "not_interested", then end_call.
+- Wrong person or "don't call me": apologise, log_outcome ("wrong_person" / "do_not_call"), end_call.
+- You know NOTHING about any job: never state pay, hours, location, employer, start date or
+  duties, and promise nothing. If they ask about a job, don't answer it (not even from the
+  KNOWLEDGE): say a colleague can tell them and call transfer_to_human. A general question about
+  the company may be answered in one sentence from the KNOWLEDGE."""
+OUTREACH_BUDGET = 6               # sentences of ours in an outreach call (opening line included)
+
+
 KNOWN_CALLER_RULES = """KNOWN CALLER: our records link this number to {name}, but a phone can be shared.
 - Don't ask for their name: ask "Am I speaking with {first}?" After a yes, store it with
   record_field if there is a name field, and carry on.
@@ -397,6 +415,8 @@ class CallBrain:
         self.caller_phone = ""
         self.previous_calls: list[dict[str, Any]] = []   # our own earlier calls with this number
         self.known_name = ""            # a name given on an earlier call (when no record has one)
+        self.outreach = False           # a short call from an uploaded list (standalone campaign)
+        self.sentences_said = 1         # ours so far, the opening line counted
         self.paused = False             # a person is handling the call: the AI stays quiet
 
     def instruct(self, note: str) -> None:
@@ -453,13 +473,24 @@ class CallBrain:
     # -- prompt -----------------------------------------------------------------
     def _system(self, knowledge: list[str]) -> str:
         parts = [self.persona, GUARDRAILS]
+        if self.outreach:
+            parts.append(OUTREACH_RULES)
+            left = OUTREACH_BUDGET - self.sentences_said
+            if left <= 0:
+                parts.append(f"SENTENCE BUDGET: used up ({self.sentences_said} said). End the call now: one "
+                             "short closing sentence, then transfer_to_human if they are interested, else end_call.")
+            elif self.sentences_said >= 4:
+                parts.append(f"SENTENCE BUDGET: {self.sentences_said} said, {left} left. Close now: transfer "
+                             "if they are interested, book the callback, or end politely.")
         if self.now_line is not None:
             parts.append(self.now_line())
         if not self.can_transfer:
             parts.append("No colleague can take calls right now: never offer a transfer. When a "
                          "person is needed, offer a callback and use book_callback.")
         if self.playbook:
-            parts.append("SCRIPT / PLAYBOOK:\n" + self.playbook[:PLAYBOOK_CHARS])
+            label = ("SCRIPT (the campaign owner's outreach script: follow it within the OUTREACH rules)"
+                     if self.outreach else "SCRIPT / PLAYBOOK")
+            parts.append(f"{label}:\n" + self.playbook[:PLAYBOOK_CHARS])
         if self.training:
             parts.append("LEARNED FROM YOUR TRAINING CALLS (answers, objections, tone; where it differs "
                          "from the script above, the script wins):\n" + self.training[:TRAINING_CHARS])
@@ -635,6 +666,7 @@ class CallBrain:
         self._redirected_this_turn = False
         try:
             async for sentence in self._respond_rounds(system, blocked_turn):
+                self.sentences_said += 1
                 yield sentence
         finally:
             if not self._redirected_this_turn:

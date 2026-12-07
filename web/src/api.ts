@@ -443,12 +443,15 @@ export async function testAlert(): Promise<{ ok: boolean; status?: string; error
   return (await fetch("/voip/alerts/test", { method: "POST" })).json();
 }
 export interface CallbackRow { id: number; call_id: number; phone: string; via: string; at: number; spoken: string;
-  status: string; detail: string; next_call_id: number | null }
+  status: string; detail: string; next_call_id: number | null; who: "ai" | "recruiter"; name: string; note?: string }
 export async function getCallbacks(): Promise<{ callbacks: CallbackRow[] }> {
   return (await fetch("/voip/callbacks")).json();
 }
 export async function cancelCallback(id: number): Promise<{ ok: boolean }> {
   return (await fetch(`/voip/callbacks/${id}/cancel`, { method: "POST" })).json();
+}
+export async function callbackDone(id: number): Promise<{ ok: boolean }> {
+  return (await fetch(`/voip/callbacks/${id}/done`, { method: "POST" })).json();
 }
 // ── Campaigns (automatic calling, CRM v2) ─────────────────────────────────────
 export interface Campaign {
@@ -457,7 +460,18 @@ export interface Campaign {
   retry_policy: { max_attempts?: number; gaps_hours?: number[] }; daily_cost_cap: number; per_call_cost_cap: number;
   max_call_seconds: number; consent_basis: "applied" | "registered" | "cold"; cold_signoff: { by?: string; at?: number };
   paused_reason: string; counts: Record<string, number>; spend_today: number; calls_last_minute: number;
-  enable_problem: string;
+  enable_problem: string; source?: "crm" | "upload"; script?: string; transfer_to?: string;
+}
+export interface UploadResult {
+  ok: boolean; error?: string; added?: number; duplicates_skipped?: number;
+  invalid?: { row: number; reason: string }[]; invalid_total?: number;
+}
+/** An Excel (.xlsx) or CSV list of Name + Phone for an upload campaign. */
+export async function uploadCampaignList(id: number, file: File): Promise<UploadResult> {
+  const form = new FormData();
+  form.append("file", file);
+  const r = await fetch(`/voip/campaigns/${id}/items/upload`, { method: "POST", body: form });
+  try { return await r.json(); } catch { return { ok: false, error: `upload failed (HTTP ${r.status})` }; }
 }
 export interface CampaignItem {
   id: number; applicant_id: number; phone: string; name: string; state: string; attempts: number; next_at: number;

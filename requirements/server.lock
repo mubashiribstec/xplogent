@@ -46,6 +46,8 @@ ctranslate2==4.8.3
     # via faster-whisper
 docstring-parser==0.18.0
     # via anthropic
+et-xmlfile==2.0.0
+    # via openpyxl
 fastapi==0.143.0
     # via xplogent (pyproject.toml)
 faster-whisper==1.2.1
@@ -127,6 +129,8 @@ openai==3.29.0
     # via xplogent (pyproject.toml)
 opentelemetry-api==1.45.1
     # via fastapi
+openpyxl==3.1.5
+    # via xplogent (pyproject.toml)
 packaging==26.3
     # via
     #   huggingface-hub

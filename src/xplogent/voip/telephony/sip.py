@@ -963,7 +963,8 @@ class SipTrunk(asyncio.DatagramProtocol):
             await self.refer(call, target)
 
         async def ai_transfer(reason: str) -> None:     # failures: the session resumes
-            await transfer_to("")
+            # A campaign may name its own target (an extension or a FreePBX queue, e.g. 201 / 600).
+            await transfer_to(str((getattr(call.brain, "brief", None) or {}).get("transfer_to") or ""))
 
         async def send_dtmf(digits: str) -> None:
             call.rtp.queue_dtmf(digits)

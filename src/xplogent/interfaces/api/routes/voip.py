@@ -10,7 +10,7 @@ import re
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Request, WebSocket
+from fastapi import APIRouter, Request, UploadFile, WebSocket
 from fastapi.responses import JSONResponse
 
 from xplogent.core.config import load_config
@@ -174,7 +174,34 @@ def _campaign_fields(body: dict, current: dict | None = None) -> tuple[dict, str
             out["sale_id"] = int(body["sale_id"])
         except (TypeError, ValueError):
             return {}, "sale_id must be a number"
+    if "source" in body and current is None:               # fixed once the campaign exists
+        if body["source"] not in ("crm", "upload"):
+            return {}, "source must be crm or upload"
+        out["source"] = body["source"]
+    if "script" in body:
+        script = str(body["script"] or "").replace("\r\n", "\n").strip()
+        if len(script) > 2000:
+            return {}, "the script is too long (at most 2,000 characters)"
+        out["script"] = script
+    if "transfer_to" in body:
+        target = transfer_target(str(body["transfer_to"] or ""))
+        if body["transfer_to"] and not target:
+            return {}, "transfer_to must be an extension or queue number (e.g. 201, 600) or a +country number"
+        out["transfer_to"] = target
     return out, ""
+
+
+def transfer_target(raw: str) -> str:
+    """A campaign's transfer number: E.164 (+44…), or a PBX extension / queue (201, 600)."""
+    from xplogent.voip.control import clean_number
+
+    raw = raw.strip()
+    if not raw:
+        return ""
+    short = re.sub(r"[\s()-]", "", raw)
+    if re.fullmatch(r"[0-9*#]{2,15}", short) and not short.startswith("00"):
+        return short
+    return clean_number(raw)
 
 
 def _campaign_view(store, c: dict, cfg) -> dict:
@@ -205,6 +232,8 @@ async def voip_campaign_create(body: dict) -> dict:
     fields, problem = _campaign_fields(body)
     if problem:
         return {"ok": False, "error": problem}
+    if fields.get("source") == "upload":
+        return _create_upload_campaign(fields)
     if not fields.get("sale_id"):
         return {"ok": False, "error": "pick a vacancy (sale_id)"}
     cfg = load_config()
@@ -219,6 +248,57 @@ async def voip_campaign_create(body: dict) -> dict:
         view = _campaign_view(store, store.get_campaign(cid), cfg)
     deps.audit_event("voip_campaign_create", target=f"{cid}: sale {fields['sale_id']}", risk="medium")
     return {"ok": True, "campaign": view}
+
+
+def _create_upload_campaign(fields: dict) -> dict:
+    """A standalone campaign: its own uploaded list, no vacancy and no CRM."""
+    if not fields.get("name"):
+        return {"ok": False, "error": "give the campaign a name"}
+    if not fields.get("consent_basis"):
+        return {"ok": False, "error": "pick the consent basis (applied, registered or cold)"}
+    cfg = load_config()
+    mode = str((cfg.voip or {}).get("telephony") or "telnyx")
+    fields.setdefault("line", {"sip": "sip", "extension": "extension"}.get(mode, "telnyx"))
+    fields.update(template="", sale_id=None, enabled=0)
+    fields.setdefault("max_call_seconds", 240)          # short outreach calls
+    fields.setdefault("retry_policy", {"max_attempts": 3, "gaps_hours": [2, 22, 24]})
+    with Store(cfg.db_path) as store:
+        cid = store.create_campaign(fields)
+        view = _campaign_view(store, store.get_campaign(cid), cfg)
+    deps.audit_event("voip_campaign_create", target=f"{cid}: upload list", risk="medium")
+    return {"ok": True, "campaign": view}
+
+
+@router.post("/voip/campaigns/{campaign_id}/items/upload")
+async def voip_campaign_upload(campaign_id: int, request: Request, file: UploadFile):
+    """An Excel (.xlsx) or CSV list of Name + Phone for an upload campaign. Bad rows are skipped
+    and reported; numbers already in the campaign are skipped."""
+    from xplogent.voip import upload
+
+    try:
+        if int(request.headers.get("content-length") or 0) > upload.MAX_BYTES + 64 * 1024:
+            return JSONResponse({"ok": False, "error": "the file is too large (at most 5 MB)"}, status_code=400)
+    except ValueError:
+        pass
+    cfg = load_config()
+    with Store(cfg.db_path) as store:
+        c = store.get_campaign(campaign_id)
+    if c is None:
+        return JSONResponse({"ok": False, "error": "no such campaign"}, status_code=404)
+    if c.get("source") != "upload":
+        return JSONResponse({"ok": False, "error": "this campaign takes its candidates from the CRM, not a file"},
+                            status_code=400)
+    data = await file.read(upload.MAX_BYTES + 1)
+    try:
+        parsed = upload.parse_contacts(file.filename or "", data)
+    except upload.UploadError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    with Store(cfg.db_path) as store:
+        out = upload.queue_contacts(store, campaign_id, parsed)
+        out["campaign"] = _campaign_view(store, store.get_campaign(campaign_id), cfg)
+    deps.audit_event("voip_campaign_upload", target=f"{campaign_id}: +{out['added']} "
+                     f"({out['duplicates_skipped']} duplicate, {out['invalid_total']} invalid)", risk="medium")
+    return out
 
 
 @router.get("/voip/campaigns/{campaign_id}")
@@ -299,6 +379,8 @@ async def voip_campaign_refill(campaign_id: int) -> dict:
         c = store.get_campaign(campaign_id)
     if c is None:
         return {"ok": False, "error": "no such campaign"}
+    if c.get("source") == "upload":
+        return {"ok": False, "error": "an upload campaign has no CRM: add people by uploading a file"}
     return await get_service().dialler.refill(cfg, c)
 
 
@@ -315,11 +397,22 @@ async def voip_campaigns_stop_all(body: dict | None = None) -> dict:
 
 @router.get("/voip/callbacks")
 async def voip_callbacks(limit: int = 50) -> dict:
-    """Callbacks the agent promised (the AI places them at the agreed time)."""
+    """Callbacks the agent promised: the AI places its own at the agreed time; a recruiter's
+    (``who: recruiter``) is for a person to dial by hand."""
     with Store(load_config().db_path) as store:
         rows = store.list_callbacks(max(1, min(limit, 200)))
-    return {"callbacks": [{k: r[k] for k in ("id", "call_id", "phone", "via", "at", "spoken", "status",
-                                             "detail", "next_call_id")} for r in rows]}
+    return {"callbacks": [{k: r.get(k) for k in ("id", "call_id", "phone", "via", "at", "spoken", "status",
+                                                 "detail", "next_call_id", "note")}
+                          | {"who": r.get("who") or "ai", "name": r.get("name") or ""} for r in rows]}
+
+
+@router.post("/voip/callbacks/{callback_id}/done")
+async def voip_callback_done(callback_id: int) -> dict:
+    """A person has made this callback (recruiter callbacks are dialled by hand, never by us)."""
+    with Store(load_config().db_path) as store:
+        store.set_callback_status(callback_id, "done", "called by a person (marked in the dashboard)")
+    deps.audit_event("voip_callback_done", target=str(callback_id), risk="low")
+    return {"ok": True}
 
 
 @router.post("/voip/callbacks/{callback_id}/cancel")
@@ -917,6 +1010,8 @@ async def voip_call_crm_resend(call_id: int) -> dict:
         payload = store.get_crm_payload(call_id)
     if call.get("demo"):
         return {"ok": False, "error": "demo calls are never sent to the CRM"}
+    if (call.get("brief") or {}).get("no_crm"):
+        return {"ok": False, "error": "calls from an uploaded list are never sent to the CRM"}
     if payload is None:
         return {"ok": False, "error": "this call has no stored CRM summary to resend"}
     with Store(cfg.db_path) as store:         # a manual resend restarts the outbox's retries

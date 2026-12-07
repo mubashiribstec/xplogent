@@ -242,7 +242,8 @@ class TelnyxTrunk:
             await client.transfer(ccid, target, client_state=f"xfer:{ccid}")
 
         async def transfer(reason: str) -> None:      # the agent decided to hand over
-            await transfer_to("")
+            # A campaign may name its own target (an E.164 number here: Telnyx can't route "201").
+            await transfer_to(str((getattr(brain, "brief", None) or {}).get("transfer_to") or ""))
 
         async def send_dtmf(digits: str) -> None:
             await client.send_dtmf(ccid, digits)
