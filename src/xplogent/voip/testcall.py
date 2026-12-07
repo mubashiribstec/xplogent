@@ -124,7 +124,8 @@ async def run_test_call(websocket, cfg: Config | None = None, *, stt=None, tts=N
             session.transfer_done()
 
     async def transfer(reason: str) -> None:
-        simulate_transfer(str(v.get("transfer_number", "")), reason)
+        target = str((brief or {}).get("transfer_to") or "") or str(v.get("transfer_number", ""))
+        simulate_transfer(target, reason)
 
     async def send_dtmf(digits: str) -> None:
         outbox.put_nowait({"type": "dtmf_sent", "digits": digits})
@@ -147,6 +148,24 @@ async def run_test_call(websocket, cfg: Config | None = None, *, stt=None, tts=N
     info: dict[str, Any] = {"direction": "inbound", "from": "browser test", "to": "",
                             "test": True, "transport": "browser", "direction_label": "test",
                             "contact_id": int(contact_id) if str(contact_id or "").isdigit() else None}
+    brief: dict[str, Any] = {}
+    extra_kw: dict[str, Any] = {}
+    if str(start.get("campaign_id") or "").isdigit():
+        # Test a campaign: an outbound call as if the person answered, with the campaign's
+        # script and transfer number. Nothing is dialled, locked, counted or changed on the list.
+        from xplogent.voip.dialler import campaign_brief
+
+        with Store(cfg.db_path) as cs:
+            campaign = cs.get_campaign(int(start["campaign_id"]))
+        if campaign is None:
+            outbox.put_nowait({"type": "error", "error": "no such campaign"})
+        else:
+            name = " ".join(str(start.get("name") or "").split())[:80] or "Sarah Khan"
+            brief = campaign_brief(campaign, {"candidate": {"name": name, "first_name": name.split()[0]}},
+                                   test=True)
+            info = {"direction": "outbound", "from": "", "to": "browser test", "test": True,
+                    "transport": "browser", "direction_label": "test", "brief": brief}
+            extra_kw["listen_first"] = False
     box: list[int] = []
     session = brain = None
     call_id = 0
@@ -155,13 +174,14 @@ async def run_test_call(websocket, cfg: Config | None = None, *, stt=None, tts=N
             cfg, store, info, send_audio=send_audio, clear_audio=clear_audio, hangup=hangup,
             transfer=transfer, stt=stt, tts=tts if tts is not None else (None if voice else SilentTTS()),
             provider=provider, retrieve=retrieve, on_events=on_events, send_dtmf=send_dtmf,
-            idle_prompt_s=300.0, idle_hangup_s=900.0)
+            idle_prompt_s=300.0, idle_hangup_s=900.0, **extra_kw)
         box.append(call_id)
         if voice:
             session.tts = VoiceOrText(session.tts, voice_failed)
         session.on_turn = lambda speaker, text: on_turn(box, speaker, text)
         outbox.put_nowait({"type": "started", "call_id": call_id, "voice": voice,
-                           "contact": (brain.contact or {}).get("name") or ""})
+                           "contact": (brain.contact or {}).get("name") or "",
+                           "campaign": (brief.get("candidate") or {}).get("name") if brief else ""})
 
         async def transfer_to(number: str) -> None:
             simulate_transfer(number, "from the dashboard")

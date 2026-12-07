@@ -461,7 +461,11 @@ export interface Campaign {
   max_call_seconds: number; consent_basis: "applied" | "registered" | "cold"; cold_signoff: { by?: string; at?: number };
   paused_reason: string; counts: Record<string, number>; spend_today: number; calls_last_minute: number;
   enable_problem: string; source?: "crm" | "upload"; script?: string; transfer_to?: string;
+  agent_name?: string; opening?: string; max_sentences?: number; opening_preview?: string;
 }
+/** Ring a test number with a campaign's script (a test: no dial lock, not counted, the list unchanged). */
+export const testCampaignCall = (id: number, number: string, name: string) =>
+  postJSON<{ ok: boolean; error?: string; state?: string; call_id?: number }>(`/voip/campaigns/${id}/test-call`, { number, name });
 export interface UploadResult {
   ok: boolean; error?: string; added?: number; duplicates_skipped?: number;
   invalid?: { row: number; reason: string }[]; invalid_total?: number;

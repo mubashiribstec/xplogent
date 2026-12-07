@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { Megaphone } from "lucide-react";
+import { FlaskConical, ListChecks, Megaphone, PhoneCall, Plus, ShieldCheck } from "lucide-react";
 import {
   Campaign, CampaignItem, CrmSale, coldSignoff, createCampaign, crmQueue, crmSales, enableCampaign, getCampaign,
-  getCampaigns, getFullConfig, patchConfig, putSecrets, refillCampaign, stopAllCampaigns, updateCampaign,
-  type UploadResult, uploadCampaignList,
+  getCampaigns, getFullConfig, patchConfig, putSecrets, refillCampaign, stopAllCampaigns, testCampaignCall,
+  updateCampaign, type UploadResult, uploadCampaignList,
 } from "../api";
 import { CardBoundary } from "../components/CardBoundary";
 import { useToast } from "../components/Toast";
+import { useSubRoute } from "../lib/router";
+import { Badge, Button, Card, EmptyState, PageHeader, Tabs } from "../ui";
 import { useConfirm } from "../ui/confirm";
+import { TestCall } from "./CallControls";
 import { visibleInterval } from "./calls/shared";
 
+type Toaster = (m: string, k?: any) => void;
 const STATE: Record<string, string> = {
   queued: "waiting", dialling: "ringing", in_call: "on a call", retry_wait: "try again later", done: "done",
   skipped: "skipped", failed: "failed",
@@ -18,81 +22,111 @@ const OUTCOME: Record<string, string> = {
   interested: "interested", callback: "callback", recruiter_callback: "recruiter callback",
   not_interested: "not interested", no_job: "not looking", do_not_call: "do not call", voicemail: "voicemail",
   no_answer: "no answer", busy: "busy", number_unobtainable: "bad number", wrong_person: "wrong person",
-  abandoned: "hung up", screen_incomplete: "screen unfinished", interrupted: "cut off",
+  abandoned: "hung up", screen_incomplete: "screen unfinished", interrupted: "cut off", transferred: "put through",
 };
 const COUNTERS: [string, string][] = [
-  ["queued", "waiting"], ["dialling", "ringing"], ["in_call", "on a call"], ["outcome:interested", "interested"],
+  ["queued", "waiting"], ["retry_wait", "to try again"], ["dialling", "ringing"], ["in_call", "on a call"],
+  ["outcome:transferred", "put through"], ["outcome:interested", "interested"], ["outcome:recruiter_callback", "recruiter callback"],
   ["outcome:callback", "callback"], ["outcome:not_interested", "not interested"], ["outcome:voicemail", "voicemail"],
   ["outcome:no_answer", "no answer"], ["skipped", "skipped"], ["done", "done"],
 ];
 const when = (t: number) => (t ? new Date(t * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "");
 
-/** Automatic calling: one campaign per vacancy, candidates from the CRM, with hard limits. */
+/** The owner's example: a Kingsbury nurses outreach script with its objection branches. */
+export const EXAMPLE_SCRIPT = `Hi [Name], my name is [Your Name], calling from Kingsbury Personnel Recruitment. I hope you're doing well today.
+(If they ask who we are: we are a recruitment company and we recruit nurses for a number of healthcare settings across the UK.)
+I'm calling because I just came across your CV online and I wanted to check whether you're currently open to options?
+
+1. If they say "I'm not looking for a job":
+"Absolutely, I completely understand. I'm not calling to suggest that you need to leave your current position. I just wanted to check whether you'd be open to hearing about something if it was potentially better suited to you."
+
+2. If they say "I'm happy where I am":
+"That's good to hear. Just out of curiosity, if something came up with better pay, a better location or more suitable shifts, would you ever consider looking?"`;
+export const EXAMPLE_OPENING = "Good morning/afternoon, may I speak with [Candidate Name] please?";
+const PLACEHOLDERS = "[Candidate Name] = their full name · [Name] = first name · [Your Name] = the agent's name (always said as the AI assistant) · Good morning/afternoon = the right time of day";
+
+type Sub = "list" | "new" | "test" | "tps";
+const SUBS = ["list", "new", "test", "tps"] as const;
+
+/** Automatic calling: an uploaded list (no CRM) or a CRM vacancy's candidates, with hard limits. */
 export function Campaigns() {
   const toast = useToast();
   const confirm = useConfirm();
+  const [sub, setSub] = useSubRoute<Sub>("campaigns", SUBS, "list");
+  const [testId, setTestId] = useState<number | null>(null);
   const [data, setData] = useState<{ campaigns: Campaign[]; stop_all: boolean; agent_on: boolean } | null>(null);
   const load = () => getCampaigns().then(setData).catch(() => {});
   useEffect(() => { load(); return visibleInterval(load, 5000); }, []);
-  if (!data) return <div className="pane"><p className="dim">loading…</p></div>;
+  if (!data) return <div className="pane"><div className="pane-wide"><div className="card"><div className="skeleton" style={{ height: 120 }} /></div></div></div>;
+  const on = data.campaigns.filter((c) => c.enabled).length;
+  const tabs = [
+    { id: "list" as Sub, label: "Campaigns", icon: ListChecks, badge: on ? <Badge tone="ok">{on} on</Badge> : undefined },
+    { id: "new" as Sub, label: "New campaign", icon: Plus },
+    { id: "test" as Sub, label: "Test a campaign", icon: FlaskConical },
+    { id: "tps" as Sub, label: "TPS screening", icon: ShieldCheck },
+  ];
   return (
     <div className="pane">
       <div className="pane-wide">
-        <div className="page-head">
-          <h1><Megaphone size={22} /> Campaigns</h1>
-          <button className={`btn ${data.stop_all ? "" : "danger"}`} onClick={async () => {
-            if (!data.stop_all && !(await confirm({ title: "Stop every campaign?", body: "Calls in progress finish; nothing new is dialled.", confirmLabel: "Stop all", danger: true }))) return;
-            await stopAllCampaigns(!data.stop_all); toast(data.stop_all ? "campaigns may dial again" : "all campaigns stopped",
-              data.stop_all ? "success" : "error"); load();
-          }}>{data.stop_all ? "Resume campaigns" : "Stop all"}</button>
-        </div>
+        <PageHeader icon={Megaphone} title="Campaigns"
+          description="Calls a list of people for you inside the calling hours: an uploaded Excel / CSV list (no CRM), or a CRM vacancy's candidates."
+          actions={<>
+            <Badge tone={data.agent_on ? "ok" : "bad"}>{data.agent_on ? "Phone agent on" : "Phone agent off"}</Badge>
+            <Button variant={data.stop_all ? "secondary" : "danger"} onClick={async () => {
+              if (!data.stop_all && !(await confirm({ title: "Stop every campaign?", body: "Calls in progress finish; nothing new is dialled.", confirmLabel: "Stop all", danger: true }))) return;
+              await stopAllCampaigns(!data.stop_all); toast(data.stop_all ? "campaigns may dial again" : "all campaigns stopped",
+                data.stop_all ? "success" : "error"); load();
+            }}>{data.stop_all ? "Resume campaigns" : "Stop all"}</Button>
+          </>} />
         {data.stop_all && <div className="warn-banner">Stop all is on: no campaign dials until you resume.</div>}
-        {!data.agent_on && <div className="warn-banner">The phone agent is off (Calls → Go live): campaigns don't dial.</div>}
-        <p className="explain">A campaign calls people automatically, inside the calling hours, in one of two ways.
-          <b> From a CRM vacancy</b>: the vacancy's candidates, nearest first; before each call it re-checks the CRM, the
-          do-not-call list, TPS when needed and the CRM's dial lock, and every result goes back to the CRM.
-          <b> From an uploaded list</b> (Excel or CSV of names and numbers): no CRM at all; short outreach calls that put an
-          interested person through to your extension or queue, and book a callback for a recruiter when asked. No
-          answer, busy and voicemail are tried again later.</p>
-        <CardBoundary name="New campaign"><NewCampaign onMade={load} toast={toast} /></CardBoundary>
-        {data.campaigns.map((c) => (
-          <CardBoundary key={c.id} name={c.name}><CampaignCard c={c} onChange={load} toast={toast} /></CardBoundary>))}
-        <CardBoundary name="TPS screening"><TpsCard toast={toast} /></CardBoundary>
+        {!data.agent_on && <div className="warn-banner">The phone agent is off (Calls → Go live): campaigns don't dial. Tests still work.</div>}
+        <Tabs<Sub> label="Campaign sections" value={sub} onChange={setSub} tabs={tabs} />
+        {sub === "list" && (data.campaigns.length === 0
+          ? <Card><EmptyState icon={Megaphone} title="No campaigns yet"
+              actions={<Button variant="primary" icon={Plus} onClick={() => setSub("new")}>New campaign</Button>}>
+              Upload a list of names and numbers, write the script, test it here, then switch it on.</EmptyState></Card>
+          : data.campaigns.map((c) => (
+            <CardBoundary key={c.id} name={c.name}>
+              <CampaignCard c={c} onChange={load} toast={toast} onTest={() => { setTestId(c.id); setSub("test"); }} />
+            </CardBoundary>)))}
+        {sub === "new" && <CardBoundary name="New campaign"><NewCampaign onMade={() => { load(); setSub("list"); }} toast={toast} /></CardBoundary>}
+        {sub === "test" && <CardBoundary name="Test a campaign">
+          <TestCampaign campaigns={data.campaigns} initial={testId} toast={toast} /></CardBoundary>}
+        {sub === "tps" && <CardBoundary name="TPS screening"><TpsCard toast={toast} /></CardBoundary>}
       </div>
     </div>
   );
 }
 
-function NewCampaign({ onMade, toast }: { onMade: () => void; toast: (m: string, k?: any) => void }) {
+function NewCampaign({ onMade, toast }: { onMade: () => void; toast: Toaster }) {
   const [kind, setKind] = useState<"crm" | "upload">("upload");
   return (
-    <div className="card">
-      <h3>New campaign</h3>
-      <div className="row wrap" role="radiogroup" aria-label="Where the people come from" style={{ gap: 8, marginBottom: 10 }}>
+    <Card title="New campaign" description="Where do the people come from?">
+      <div className="row wrap" role="radiogroup" aria-label="Where the people come from" style={{ gap: 8, marginBottom: 12 }}>
         <button type="button" role="radio" aria-checked={kind === "upload"} className={`btn sm ${kind === "upload" ? "primary" : ""}`}
           onClick={() => setKind("upload")}>Upload a list (Excel / CSV)</button>
         <button type="button" role="radio" aria-checked={kind === "crm"} className={`btn sm ${kind === "crm" ? "primary" : ""}`}
           onClick={() => setKind("crm")}>From a CRM vacancy</button>
       </div>
       {kind === "upload" ? <NewUploadCampaign onMade={onMade} toast={toast} /> : <NewCrmCampaign onMade={onMade} toast={toast} />}
-    </div>
+    </Card>
   );
 }
 
-const SCRIPT_EXAMPLE = "We have new care roles near you and wanted to check if you're looking for work at the moment. "
-  + "Are you available to start in the next few weeks?";
-
-function NewUploadCampaign({ onMade, toast }: { onMade: () => void; toast: (m: string, k?: any) => void }) {
-  const [f, setF] = useState({ name: "", line: "extension", consent_basis: "applied", transfer_to: "", script: "" });
+function NewUploadCampaign({ onMade, toast }: { onMade: () => void; toast: Toaster }) {
+  const [f, setF] = useState({ name: "", line: "extension", consent_basis: "applied", transfer_to: "", agent_name: "",
+    opening: EXAMPLE_OPENING, script: "" });
   const set = (u: Partial<typeof f>) => setF({ ...f, ...u });
   return (
     <div>
-      <p className="dim small mt-0">Xplogent runs this one by itself: you upload the names and numbers, it dials them, keeps
-        each call to 4–6 sentences, puts interested people through to the number below, and books a callback for a
-        recruiter when asked. It never states job details or pay. Nothing is sent to the CRM.</p>
+      <p className="dim small mt-0">Xplogent runs this one by itself, with no CRM: it rings each person on your list, follows
+        your script with short replies, answers questions about the company from the knowledge base, puts interested people
+        through to the number below, and books a callback for a recruiter when asked. It never states job details or pay.</p>
       <div className="row wrap" style={{ gap: 10, alignItems: "flex-end" }}>
         <label className="bud"><span className="lbl-sm">Campaign name</span>
-          <input value={f.name} onChange={(e) => set({ name: e.target.value })} placeholder="Care outreach · Leeds" style={{ width: 220 }} /></label>
+          <input value={f.name} onChange={(e) => set({ name: e.target.value })} placeholder="Nurses outreach · December" style={{ width: 220 }} /></label>
+        <label className="bud"><span className="lbl-sm">Agent's name ([Your Name])</span>
+          <input value={f.agent_name} onChange={(e) => set({ agent_name: e.target.value })} placeholder="Emma" style={{ width: 140 }} /></label>
         <label className="bud"><span className="lbl-sm">Line</span>
           <select value={f.line} onChange={(e) => set({ line: e.target.value })}>
             <option value="extension">PBX extension</option><option value="sip">SIP trunk</option><option value="telnyx">Telnyx</option>
@@ -106,22 +140,46 @@ function NewUploadCampaign({ onMade, toast }: { onMade: () => void; toast: (m: s
             <option value="registered">they registered with us</option>
             <option value="cold">cold (no prior contact)</option></select></label>
       </div>
-      <label className="bud mt-2" style={{ display: "block" }}><span className="lbl-sm">Outreach script (what the agent says after
-        checking it's the right person; keep it to two or three short sentences)</span>
-        <textarea rows={3} value={f.script} onChange={(e) => set({ script: e.target.value })} placeholder={SCRIPT_EXAMPLE}
-          maxLength={2000} style={{ width: "100%" }} /></label>
-      <button className="btn mt-2" disabled={!f.name.trim() || !f.transfer_to.trim()} onClick={async () => {
-        const r = await createCampaign({ source: "upload", ...f, script: f.script.trim() || SCRIPT_EXAMPLE });
+      <ScriptFields opening={f.opening} script={f.script} onOpening={(v) => set({ opening: v })} onScript={(v) => set({ script: v })} />
+      <button className="btn primary mt-2" disabled={!f.name.trim() || !f.transfer_to.trim()} onClick={async () => {
+        const r = await createCampaign({ source: "upload", ...f, script: f.script.trim() || EXAMPLE_SCRIPT });
         if (!r.ok) { toast(r.error ?? "could not create", "error"); return; }
-        toast("campaign created (off): upload your list, then switch it on", "success");
-        setF({ name: "", line: f.line, consent_basis: f.consent_basis, transfer_to: f.transfer_to, script: "" });
+        toast("campaign created (off): upload your list, test it, then switch it on", "success");
         onMade();
       }}>Create campaign (starts off)</button>
     </div>
   );
 }
 
-function NewCrmCampaign({ onMade, toast }: { onMade: () => void; toast: (m: string, k?: any) => void }) {
+/** The opening line and the script, with the placeholders explained and the example one click away. */
+function ScriptFields({ opening, script, onOpening, onScript, commit }: {
+  opening: string; script: string; onOpening: (v: string) => void; onScript: (v: string) => void;
+  commit?: boolean;   // edit in place (save on blur) instead of a controlled form
+}) {
+  return (
+    <div className="mt-2">
+      <label className="bud" style={{ display: "block" }}><span className="lbl-sm">Opening line (who you ask for; the AI disclosure is
+        added after the greeting if it isn't in it)</span>
+        {commit
+          ? <input defaultValue={opening} maxLength={300} style={{ width: "100%" }} onBlur={(e) => onOpening(e.target.value)} />
+          : <input value={opening} maxLength={300} style={{ width: "100%" }} onChange={(e) => onOpening(e.target.value)} />}</label>
+      <label className="bud mt-2" style={{ display: "block" }}>
+        <span className="lbl-sm row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
+          <span>Script (after they answer: what to say, what to ask, and how to answer what people usually say)</span>
+          {!commit && <button type="button" className="linkx" onClick={() => onScript(EXAMPLE_SCRIPT)}>Use the example (Kingsbury nurses)</button>}
+        </span>
+        {commit
+          ? <textarea key={script.length} rows={9} defaultValue={script} maxLength={2000} style={{ width: "100%" }} onBlur={(e) => onScript(e.target.value)} />
+          : <textarea rows={9} value={script} maxLength={2000} placeholder={EXAMPLE_SCRIPT} style={{ width: "100%" }} onChange={(e) => onScript(e.target.value)} />}
+      </label>
+      <p className="dim xsmall mt-0">{PLACEHOLDERS}. Write the branches as "If they say …: …": the agent follows them, keeps
+        each reply to one or two sentences, and if someone else answers it asks their name and talks to them instead (never
+        about the candidate).</p>
+    </div>
+  );
+}
+
+function NewCrmCampaign({ onMade, toast }: { onMade: () => void; toast: Toaster }) {
   const [search, setSearch] = useState("");
   const [sales, setSales] = useState<CrmSale[] | null>(null);
   const [problem, setProblem] = useState("");
@@ -180,7 +238,7 @@ function NewCrmCampaign({ onMade, toast }: { onMade: () => void; toast: (m: stri
   );
 }
 
-function CampaignCard({ c, onChange, toast }: { c: Campaign; onChange: () => void; toast: (m: string, k?: any) => void }) {
+function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: () => void; toast: Toaster; onTest: () => void }) {
   const confirm = useConfirm();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<CampaignItem[] | null>(null);
@@ -189,7 +247,7 @@ function CampaignCard({ c, onChange, toast }: { c: Campaign; onChange: () => voi
   useEffect(() => { if (open) loadItems(); }, [open, c.counts]);
   const save = async (body: Record<string, any>) => {
     const r = await updateCampaign(c.id, body);
-    if (!r.ok) toast(r.error ?? "could not save", "error"); else onChange();
+    if (!r.ok) toast(r.error ?? "could not save", "error"); else { toast("saved", "success"); onChange(); }
   };
   const toggle = async () => {
     const r = await enableCampaign(c.id, !c.enabled);
@@ -200,63 +258,85 @@ function CampaignCard({ c, onChange, toast }: { c: Campaign; onChange: () => voi
   const n = c.counts ?? {};
   const upload = c.source === "upload";
   return (
-    <div className="card">
-      <div className="row wrap" style={{ justifyContent: "space-between", alignItems: "center" }}>
-        <h3 style={{ margin: 0 }}>{c.name} <span className="badge">{upload ? "uploaded list · no CRM" : "CRM vacancy"}</span></h3>
-        <button className={`btn ${c.enabled ? "" : "primary"}`} onClick={toggle}
-          title={!c.enabled && c.enable_problem ? c.enable_problem : ""}>{c.enabled ? "Switch off" : "Switch on"}</button>
-      </div>
-      <p className="small">
+    <Card title={<>{c.name} <Badge tone={upload ? "info" : undefined}>{upload ? "uploaded list · no CRM" : "CRM vacancy"}</Badge></>}
+      description={<>
         {c.enabled ? <span className="ok">● On</span> : <span className="dim">● Off</span>}
         {c.paused_reason && <span className="warn"> · paused: {c.paused_reason}</span>}
         {!c.enabled && c.enable_problem && <span className="dim"> · to switch on: {c.enable_problem}</span>}
         <span className="dim"> · spent today ${c.spend_today.toFixed(2)}{c.daily_cost_cap ? ` of $${c.daily_cost_cap.toFixed(2)}` : ""}
-          {c.sale?.salary ? ` · ${c.sale.salary}` : ""}</span>
-      </p>
+          {c.sale?.salary ? ` · ${c.sale.salary}` : ""}</span></>}
+      actions={<>
+        <Button icon={FlaskConical} onClick={onTest}>Test</Button>
+        <Button variant={c.enabled ? "secondary" : "primary"} onClick={toggle}
+          title={!c.enabled && c.enable_problem ? c.enable_problem : ""}>{c.enabled ? "Switch off" : "Switch on"}</Button>
+      </>}>
       <div className="row wrap" style={{ gap: 6 }}>
         {COUNTERS.filter(([k]) => n[k]).map(([k, label]) => <span key={k} className="badge">{n[k]} {label}</span>)}
         {Object.keys(n).length === 0 && <span className="dim">{upload ? "No one yet: upload a list below."
           : "No candidates yet: switch it on, or Refill now."}</span>}
       </div>
-      {upload && <UploadBox c={c} onChange={onChange} toast={toast} />}
+
       {upload && (
-        <div className="row wrap" style={{ gap: 10, marginTop: 10, alignItems: "flex-start" }}>
-          <label className="bud"><span className="lbl-sm">Put interested people through to</span>
-            <input defaultValue={c.transfer_to ?? ""} placeholder="201 or 600" style={{ width: 160 }}
-              onBlur={(e) => e.target.value.trim() !== (c.transfer_to ?? "") && save({ transfer_to: e.target.value.trim() })} /></label>
-          <label className="bud" style={{ flex: "1 1 320px" }}><span className="lbl-sm">Outreach script</span>
-            <textarea rows={3} defaultValue={c.script ?? ""} maxLength={2000} style={{ width: "100%" }}
-              onBlur={(e) => e.target.value.trim() !== (c.script ?? "") && save({ script: e.target.value.trim() })} /></label>
-        </div>)}
-      <div className="row wrap" style={{ gap: 10, marginTop: 10 }}>
-        <label className="bud"><span className="lbl-sm">Line</span>
-          <select value={c.line} onChange={(e) => save({ line: e.target.value })}>
-            <option value="telnyx">Telnyx</option><option value="sip">SIP trunk</option><option value="extension">PBX extension</option>
-          </select></label>
-        <label className="bud"><span className="lbl-sm">Calls at once</span>
-          <input type="number" min={1} max={20} defaultValue={c.max_concurrent} style={{ width: 60 }}
-            onBlur={(e) => Number(e.target.value) !== c.max_concurrent && save({ max_concurrent: Number(e.target.value) })} /></label>
-        <label className="bud"><span className="lbl-sm">New calls / minute</span>
-          <input type="number" min={1} max={60} defaultValue={c.calls_per_min} style={{ width: 60 }}
-            onBlur={(e) => Number(e.target.value) !== c.calls_per_min && save({ calls_per_min: Number(e.target.value) })} /></label>
-        {!upload && <label className="bud"><span className="lbl-sm">Radius (km)</span>
-          <input type="number" min={1} max={80} defaultValue={c.radius_km} style={{ width: 60 }}
-            onBlur={(e) => Number(e.target.value) !== c.radius_km && save({ radius_km: Number(e.target.value) })} /></label>}
-        <label className="bud"><span className="lbl-sm">Tries per person</span>
-          <input type="number" min={1} max={5} defaultValue={c.retry_policy?.max_attempts ?? 3} style={{ width: 60 }}
-            onBlur={(e) => save({ retry_policy: { ...c.retry_policy, max_attempts: Number(e.target.value) } })} /></label>
-        <label className="bud"><span className="lbl-sm">Daily cap ($)</span>
-          <input type="number" min={0} step={1} defaultValue={c.daily_cost_cap} style={{ width: 70 }}
-            onBlur={(e) => Number(e.target.value) !== c.daily_cost_cap && save({ daily_cost_cap: Number(e.target.value) })} /></label>
-        <label className="bud"><span className="lbl-sm">Cap per call ($)</span>
-          <input type="number" min={0} step={0.05} defaultValue={c.per_call_cost_cap} style={{ width: 70 }}
-            onBlur={(e) => Number(e.target.value) !== c.per_call_cost_cap && save({ per_call_cost_cap: Number(e.target.value) })} /></label>
-        <label className="bud"><span className="lbl-sm">Why we may call them</span>
-          <select value={c.consent_basis} onChange={(e) => save({ consent_basis: e.target.value })} style={{ minWidth: 270 }}>
-            <option value="applied">they applied for this kind of role</option>
-            <option value="registered">they registered with us</option>
-            <option value="cold">cold (no prior contact)</option></select></label>
-      </div>
+        <section className="mt-3">
+          <h4 className="mb-0">Script</h4>
+          <div className="row wrap" style={{ gap: 10, marginTop: 8, alignItems: "flex-end" }}>
+            <label className="bud"><span className="lbl-sm">Agent's name ([Your Name])</span>
+              <input defaultValue={c.agent_name ?? ""} placeholder="Emma" style={{ width: 140 }}
+                onBlur={(e) => e.target.value.trim() !== (c.agent_name ?? "") && save({ agent_name: e.target.value.trim() })} /></label>
+            <label className="bud"><span className="lbl-sm">Put interested people through to</span>
+              <input defaultValue={c.transfer_to ?? ""} placeholder="201 or 600" style={{ width: 160 }}
+                onBlur={(e) => e.target.value.trim() !== (c.transfer_to ?? "") && save({ transfer_to: e.target.value.trim() })} /></label>
+            <label className="bud"><span className="lbl-sm">Most sentences per call (0 = no cap)</span>
+              <input type="number" min={0} max={30} defaultValue={c.max_sentences ?? 0} style={{ width: 80 }}
+                onBlur={(e) => Number(e.target.value) !== (c.max_sentences ?? 0) && save({ max_sentences: Number(e.target.value) })} /></label>
+          </div>
+          <ScriptFields commit opening={c.opening || EXAMPLE_OPENING} script={c.script ?? ""}
+            onOpening={(v) => v.trim() !== (c.opening ?? "") && save({ opening: v.trim() })}
+            onScript={(v) => v.trim() !== (c.script ?? "") && save({ script: v.trim() })} />
+          {!c.script && <button type="button" className="btn sm" onClick={() => save({ script: EXAMPLE_SCRIPT, opening: c.opening || EXAMPLE_OPENING })}>
+            Use the example script (Kingsbury nurses)</button>}
+          {c.opening_preview && <p className="small mt-2"><span className="dim">The first thing they hear (for "Sarah Khan", now):</span>{" "}
+            <i>"{c.opening_preview}"</i></p>}
+        </section>)}
+
+      {upload && (
+        <section className="mt-3">
+          <h4 className="mb-0">List</h4>
+          <UploadBox c={c} onChange={onChange} toast={toast} />
+        </section>)}
+
+      <section className="mt-3">
+        <h4 className="mb-0">Calling</h4>
+        <div className="row wrap" style={{ gap: 10, marginTop: 8 }}>
+          <label className="bud"><span className="lbl-sm">Line</span>
+            <select value={c.line} onChange={(e) => save({ line: e.target.value })}>
+              <option value="telnyx">Telnyx</option><option value="sip">SIP trunk</option><option value="extension">PBX extension</option>
+            </select></label>
+          <label className="bud"><span className="lbl-sm">Calls at once</span>
+            <input type="number" min={1} max={20} defaultValue={c.max_concurrent} style={{ width: 60 }}
+              onBlur={(e) => Number(e.target.value) !== c.max_concurrent && save({ max_concurrent: Number(e.target.value) })} /></label>
+          <label className="bud"><span className="lbl-sm">New calls / minute</span>
+            <input type="number" min={1} max={60} defaultValue={c.calls_per_min} style={{ width: 60 }}
+              onBlur={(e) => Number(e.target.value) !== c.calls_per_min && save({ calls_per_min: Number(e.target.value) })} /></label>
+          {!upload && <label className="bud"><span className="lbl-sm">Radius (km)</span>
+            <input type="number" min={1} max={80} defaultValue={c.radius_km} style={{ width: 60 }}
+              onBlur={(e) => Number(e.target.value) !== c.radius_km && save({ radius_km: Number(e.target.value) })} /></label>}
+          <label className="bud"><span className="lbl-sm">Tries per person{upload ? " (2 a day at most)" : ""}</span>
+            <input type="number" min={1} max={5} defaultValue={c.retry_policy?.max_attempts ?? 3} style={{ width: 60 }}
+              onBlur={(e) => save({ retry_policy: { ...c.retry_policy, max_attempts: Number(e.target.value) } })} /></label>
+          <label className="bud"><span className="lbl-sm">Daily cap ($)</span>
+            <input type="number" min={0} step={1} defaultValue={c.daily_cost_cap} style={{ width: 70 }}
+              onBlur={(e) => Number(e.target.value) !== c.daily_cost_cap && save({ daily_cost_cap: Number(e.target.value) })} /></label>
+          <label className="bud"><span className="lbl-sm">Cap per call ($)</span>
+            <input type="number" min={0} step={0.05} defaultValue={c.per_call_cost_cap} style={{ width: 70 }}
+              onBlur={(e) => Number(e.target.value) !== c.per_call_cost_cap && save({ per_call_cost_cap: Number(e.target.value) })} /></label>
+          <label className="bud"><span className="lbl-sm">Why we may call them</span>
+            <select value={c.consent_basis} onChange={(e) => save({ consent_basis: e.target.value })} style={{ minWidth: 250 }}>
+              <option value="applied">they applied for this kind of role</option>
+              <option value="registered">they registered with us</option>
+              <option value="cold">cold (no prior contact)</option></select></label>
+        </div>
+      </section>
       {c.consent_basis === "cold" && !c.cold_signoff?.by && (
         <div className="warn-banner mt-2">
           Cold calling needs every number screened against TPS/CTPS and a lawful basis for the call. An admin must
@@ -272,8 +352,9 @@ function CampaignCard({ c, onChange, toast }: { c: Campaign; onChange: () => voi
         </div>)}
       {c.consent_basis === "cold" && c.cold_signoff?.by && <p className="dim small">
         Cold calling signed off by {c.cold_signoff.by}{c.cold_signoff.at ? ` on ${new Date(c.cold_signoff.at * 1000).toLocaleDateString()}` : ""}.</p>}
-      <div className="row" style={{ gap: 8, marginTop: 8 }}>
-        <button className="btn ghost sm" onClick={() => setOpen(!open)}>{open ? "Hide candidates" : "Show candidates"}</button>
+
+      <div className="row" style={{ gap: 8, marginTop: 12 }}>
+        <button className="btn ghost sm" onClick={() => setOpen(!open)}>{open ? "Hide people" : "Show people"}</button>
         {!upload && <button className="btn ghost sm" onClick={async () => {
           const r = await refillCampaign(c.id);
           toast(r.ok ? `${r.added} new candidate(s) from the CRM` : r.error ?? "CRM not reachable", r.ok ? "success" : "error");
@@ -282,23 +363,68 @@ function CampaignCard({ c, onChange, toast }: { c: Campaign; onChange: () => voi
       </div>
       {open && items && (
         <div className="table-scroll"><table className="data-table mt-2">
-          <thead><tr><th>Candidate</th><th>Number</th>{!upload && <th>Miles</th>}<th>Status</th><th>Tries</th><th>Result</th><th>Next try</th><th>Call</th></tr></thead>
+          <thead><tr><th>Person</th><th>Number</th>{!upload && <th>Miles</th>}<th>Status</th><th>Tries</th><th>Result</th><th>Next try</th><th>Call</th></tr></thead>
           <tbody>{items.map((it) => (
             <tr key={it.id}>
-              <td>{it.name || (it.applicant_id ? `#${it.applicant_id}` : "—")}</td><td className="mono">{it.phone}</td>
-              {!upload && <td>{it.distance_miles ?? ""}</td>}
-              <td>{STATE[it.state] ?? it.state}{it.skip_reason && <span className="dim small"> · {it.skip_reason}</span>}</td>
-              <td>{it.attempts}</td><td>{OUTCOME[it.last_outcome] ?? it.last_outcome}</td>
-              <td>{it.state === "retry_wait" ? when(it.next_at) : ""}</td>
-              <td>{it.last_call_id ? <span className="mono dim">#{it.last_call_id}</span> : ""}</td>
+              <td data-label="Person">{it.name || (it.applicant_id ? `#${it.applicant_id}` : "—")}</td>
+              <td data-label="Number" className="mono">{it.phone}</td>
+              {!upload && <td data-label="Miles">{it.distance_miles ?? ""}</td>}
+              <td data-label="Status">{STATE[it.state] ?? it.state}{it.skip_reason && <span className="dim small"> · {it.skip_reason}</span>}</td>
+              <td data-label="Tries">{it.attempts}</td><td data-label="Result">{OUTCOME[it.last_outcome] ?? it.last_outcome}</td>
+              <td data-label="Next try">{it.state === "retry_wait" ? when(it.next_at) : ""}</td>
+              <td data-label="Call">{it.last_call_id ? <span className="mono dim">#{it.last_call_id}</span> : ""}</td>
             </tr>))}</tbody>
         </table></div>)}
+    </Card>
+  );
+}
+
+/** Try a campaign before it rings anyone: in the browser (you answer as the person), or on your
+ *  own test phone. Tests use no dial lock, aren't counted and never change the list. */
+function TestCampaign({ campaigns, initial, toast }: { campaigns: Campaign[]; initial: number | null; toast: Toaster }) {
+  const [id, setId] = useState<number | null>(initial ?? campaigns[0]?.id ?? null);
+  const [person, setPerson] = useState("Sarah Khan");
+  const [number, setNumber] = useState("");
+  const [busy, setBusy] = useState(false);
+  const c = campaigns.find((x) => x.id === id) ?? null;
+  if (campaigns.length === 0) return <Card><EmptyState icon={FlaskConical} title="Nothing to test yet">
+    Create a campaign first (New campaign).</EmptyState></Card>;
+  return (
+    <div className="stack">
+      <Card title="Test a campaign" description="Hear the campaign exactly as the people on the list will: the same opening line, script, knowledge base and transfer. A test uses no dial lock, isn't counted, doesn't touch anyone on the list, and isn't limited to two calls a day.">
+        <div className="row wrap" style={{ gap: 10, alignItems: "flex-end" }}>
+          <label className="bud"><span className="lbl-sm">Campaign</span>
+            <select value={id ?? ""} onChange={(e) => setId(Number(e.target.value))} style={{ minWidth: 240 }}>
+              {campaigns.map((x) => <option key={x.id} value={x.id}>{x.name}{x.source === "upload" ? "" : " (CRM)"}</option>)}
+            </select></label>
+          <label className="bud"><span className="lbl-sm">You play (the person on the list)</span>
+            <input value={person} onChange={(e) => setPerson(e.target.value)} style={{ width: 200 }} /></label>
+        </div>
+        {c?.opening_preview && <p className="small mt-2"><span className="dim">Opening line:</span> <i>"{c.opening_preview}"</i></p>}
+        {c?.source === "upload" && !c.script && <p className="warn small">This campaign has no script yet: add one (or the example) on its card.</p>}
+      </Card>
+      {c && <TestCall key={`${c.id}:${person}`} campaign={{ id: c.id, person: person.trim() || "Sarah Khan" }} />}
+      {c && (
+        <Card title="Call my phone with this campaign"
+          description={`Rings one of your saved test numbers (Calls → Setup → Test numbers) on the campaign's line (${c.line}), as a test. Answer as ${person.trim() || "the person"}.`}>
+          <div className="row wrap" style={{ gap: 8, alignItems: "flex-end" }}>
+            <label className="bud"><span className="lbl-sm">Your test number</span>
+              <input value={number} onChange={(e) => setNumber(e.target.value)} placeholder="+44 7700 900123 or 201" style={{ width: 220 }} /></label>
+            <Button variant="primary" icon={PhoneCall} loading={busy} disabled={!number.trim()} onClick={async () => {
+              setBusy(true);
+              try {
+                const r = await testCampaignCall(c.id, number.trim(), person.trim());
+                toast(r.ok ? "ringing your phone: answer as the person on the list" : r.error ?? "could not call", r.ok ? "success" : "error");
+              } finally { setBusy(false); }
+            }}>Call my phone</Button>
+          </div>
+        </Card>)}
     </div>
   );
 }
 
 /** Upload an Excel / CSV list of Name + Phone into an upload campaign, and show what happened. */
-function UploadBox({ c, onChange, toast }: { c: Campaign; onChange: () => void; toast: (m: string, k?: any) => void }) {
+function UploadBox({ c, onChange, toast }: { c: Campaign; onChange: () => void; toast: Toaster }) {
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<UploadResult | null>(null);
@@ -338,7 +464,7 @@ function UploadBox({ c, onChange, toast }: { c: Campaign; onChange: () => void; 
 }
 
 /** Where TPS / CTPS screening is configured (needed for cold campaigns, optional otherwise). */
-export function TpsCard({ toast }: { toast: (m: string, k?: any) => void }) {
+export function TpsCard({ toast }: { toast: Toaster }) {
   const [cfg, setCfg] = useState<{ tps: Record<string, any>; keySet: boolean } | null>(null);
   const load = () => getFullConfig().then((c) => setCfg({ tps: c.voip?.tps ?? {}, keySet: !!c.secrets?.XPLOGENT_TPS_API_KEY }))
     .catch(() => {});

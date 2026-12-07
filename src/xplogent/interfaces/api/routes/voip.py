@@ -183,6 +183,19 @@ def _campaign_fields(body: dict, current: dict | None = None) -> tuple[dict, str
         if len(script) > 2000:
             return {}, "the script is too long (at most 2,000 characters)"
         out["script"] = script
+    if "agent_name" in body:
+        out["agent_name"] = " ".join(str(body["agent_name"] or "").split())[:40]
+    if "opening" in body:
+        opening = " ".join(str(body["opening"] or "").split())
+        if len(opening) > 300:
+            return {}, "the opening line is too long (at most 300 characters)"
+        out["opening"] = opening
+    if "max_sentences" in body:
+        try:
+            n = int(body["max_sentences"] or 0)
+        except (TypeError, ValueError):
+            return {}, "max_sentences must be a number (0 = no cap)"
+        out["max_sentences"] = 0 if n <= 0 else min(30, max(3, n))
     if "transfer_to" in body:
         target = transfer_target(str(body["transfer_to"] or ""))
         if body["transfer_to"] and not target:
@@ -213,9 +226,16 @@ def _campaign_view(store, c: dict, cfg) -> dict:
 
     tz, _ = hours._zone(cfg.voip or {}, None)
     midnight = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    preview = ""
+    if c.get("source") == "upload":
+        from xplogent.voip.dialler import campaign_brief
+        from xplogent.voip.service import outreach_opening
+
+        sample = {"candidate": {"name": "Sarah Khan", "first_name": "Sarah"}}
+        preview = outreach_opening(cfg.voip or {}, campaign_brief(c, sample, test=True))
     return {**c, "counts": store.item_counts(c["id"]), "spend_today": store.campaign_spend_since(c["id"], midnight),
             "calls_last_minute": store.campaign_calls_since(c["id"], _time.time() - 60),
-            "enable_problem": enable_problem(cfg, c)}
+            "enable_problem": enable_problem(cfg, c), "opening_preview": preview}
 
 
 @router.get("/voip/campaigns")
@@ -299,6 +319,28 @@ async def voip_campaign_upload(campaign_id: int, request: Request, file: UploadF
     deps.audit_event("voip_campaign_upload", target=f"{campaign_id}: +{out['added']} "
                      f"({out['duplicates_skipped']} duplicate, {out['invalid_total']} invalid)", risk="medium")
     return out
+
+
+@router.post("/voip/campaigns/{campaign_id}/test-call")
+async def voip_campaign_test_call(campaign_id: int, body: dict) -> dict:
+    """Ring a test number with this campaign's script, as a test: no CRM lookup or dial lock,
+    not counted, nothing on the list changes, and the 2-a-day rule doesn't apply."""
+    from xplogent.voip.dialler import campaign_brief
+    from xplogent.voip.service import get_service
+
+    cfg = load_config()
+    with Store(cfg.db_path) as store:
+        c = store.get_campaign(campaign_id)
+    if c is None:
+        return {"ok": False, "error": "no such campaign"}
+    number = str(body.get("number") or "").strip()
+    if not number:
+        return {"ok": False, "error": "enter your test number"}
+    name = " ".join(str(body.get("name") or "").split())[:80] or "Sarah Khan"
+    brief = campaign_brief(c, {"candidate": {"name": name, "first_name": name.split()[0]}}, test=True)
+    res = await get_service().dial(number, cfg, test=True, via=str(c.get("line") or "telnyx"), brief=brief)
+    deps.audit_event("voip_campaign_test_call", target=f"{campaign_id} -> {number}: {res.get('ok')}", risk="low")
+    return res
 
 
 @router.get("/voip/campaigns/{campaign_id}")

@@ -202,22 +202,30 @@ def _day(iso_date: str, hhmm: str = "") -> str:
     return d.strftime("%a %d %b %Y") + (f" at {hhmm[:5]}" if hhmm else "")
 
 
-OUTREACH_RULES = """OUTREACH CALL (a short call to someone on an uploaded list; you have NO job data):
-- The whole call is 4 to 6 of your sentences, your opening line included: one or two short
-  sentences per reply, no small talk, never repeat a question.
-- Once they confirm who they are, say why you are calling in one sentence (from the SCRIPT),
-  then ask the SCRIPT's questions one at a time, to the point.
-- Interested (yes, keen, wants to hear more): say you'll put them through to a colleague now,
-  then call transfer_to_human.
+OUTREACH_RULES = """OUTREACH CALL (a campaign call to someone on an uploaded list):
+- Follow the SCRIPT step by step, including its branches: when they say something the SCRIPT
+  answers (for example "I'm not looking for a job" or "I'm happy where I am"), use the SCRIPT's
+  own reply, in your words if needed.
+- One question at a time. One or two short sentences per reply; no small talk; never repeat
+  yourself or a question already answered.
+- Interested (yes, open to options, wants to hear more): say you'll put them through to a
+  colleague now, then call transfer_to_human.
 - They want a call back: agree a day and time, call book_callback with who "recruiter", read the
   time back, thank them and end_call.
-- Not interested: thank them, call log_outcome with "not_interested", then end_call.
-- Wrong person or "don't call me": apologise, log_outcome ("wrong_person" / "do_not_call"), end_call.
-- You know NOTHING about any job: never state pay, hours, location, employer, start date or
-  duties, and promise nothing. If they ask about a job, don't answer it (not even from the
-  KNOWLEDGE): say a colleague can tell them and call transfer_to_human. A general question about
-  the company may be answered in one sentence from the KNOWLEDGE."""
-OUTREACH_BUDGET = 6               # sentences of ours in an outreach call (opening line included)
+- Still not interested after the SCRIPT's replies: thank them, log_outcome "not_interested",
+  then end_call. "Don't call me again": apologise, log_outcome "do_not_call", end_call.
+- Questions about the company: answer in one sentence from the KNOWLEDGE (never more than it says).
+- Questions about a job (pay, hours, shifts, location, employer, start date, duties): you don't
+  have those details. Say a colleague can tell them and offer to put them through
+  (transfer_to_human). Never invent anything and never promise anything."""
+OUTREACH_IDENTITY_RULES = """IDENTITY CHECK: your opening line asked for {name}.
+- They confirm they are {name}: carry on with the SCRIPT.
+- It's someone else (or {name} isn't there): never mention {name}'s CV, details, application or
+  why you were calling about {name}. Ask, politely, who you are speaking with, and store their name
+  with record_field caller_name. Then introduce yourself and the company as the SCRIPT does and
+  ask THEM the SCRIPT's question (whether they are open to options); carry on with them as the
+  person you are speaking to.
+- They ask who you are before answering: you are the AI assistant calling from the company."""
 
 
 KNOWN_CALLER_RULES = """KNOWN CALLER: our records link this number to {name}, but a phone can be shared.
@@ -417,6 +425,7 @@ class CallBrain:
         self.known_name = ""            # a name given on an earlier call (when no record has one)
         self.outreach = False           # a short call from an uploaded list (standalone campaign)
         self.sentences_said = 1         # ours so far, the opening line counted
+        self.max_sentences = 0          # outreach: 0 = no cap (follow the script, short replies)
         self.paused = False             # a person is handling the call: the AI stays quiet
 
     def instruct(self, note: str) -> None:
@@ -475,11 +484,12 @@ class CallBrain:
         parts = [self.persona, GUARDRAILS]
         if self.outreach:
             parts.append(OUTREACH_RULES)
-            left = OUTREACH_BUDGET - self.sentences_said
-            if left <= 0:
+            cap = int(self.max_sentences or 0)
+            left = cap - self.sentences_said
+            if cap and left <= 0:
                 parts.append(f"SENTENCE BUDGET: used up ({self.sentences_said} said). End the call now: one "
                              "short closing sentence, then transfer_to_human if they are interested, else end_call.")
-            elif self.sentences_said >= 4:
+            elif cap and left <= 2:
                 parts.append(f"SENTENCE BUDGET: {self.sentences_said} said, {left} left. Close now: transfer "
                              "if they are interested, book the callback, or end politely.")
         if self.now_line is not None:
@@ -523,7 +533,8 @@ class CallBrain:
                     name=name, first=name.split()[0], last3=("".join(ch for ch in self.caller_phone if ch.isdigit())[-3:]
                                                          or "the same digits")))
         if self.identity_check:
-            parts.append(IDENTITY_RULES.format(name=self.identity_check))
+            rules = OUTREACH_IDENTITY_RULES if self.outreach else IDENTITY_RULES
+            parts.append(rules.format(name=self.identity_check))
         if self.opening_words:
             parts.append(f"Before your opening line the callee said: «{self.opening_words}»")
         if self.fields is not None and self.fields.specs:

@@ -10,6 +10,31 @@ for the reviewer and the owner.
 - **Knowledge base on outreach calls:** it stays **available** for general company questions.
   Any job question is still transferred, never answered (OUTREACH rules in `brain.py`).
 
+## Follow-up (scripts, testing): owner decisions
+The owner's request: the Kingsbury nurses script, Test a campaign, and the knowledge base on calls.
+
+**Decisions:**
+- **Someone else answers:** the agent asks their name and offers them the same opportunity. It
+  never mentions the candidate's details. This replaces "apologise and end" for outreach calls
+  only; CRM campaigns keep IDENTITY_RULES.
+- **Call length:** follow the script with short replies (1–2 sentences each) and no total cap.
+  The per-campaign "Most sentences per call" is off by default. This replaces the earlier fixed
+  4–6.
+- **Knowledge base:** company questions only. Job questions still go to a colleague.
+
+**Built:**
+- campaign fields `agent_name`, `opening` and `max_sentences`;
+- `render_script` placeholders;
+- `outreach_opening`, where the AI and recording disclosure can't be dropped;
+- the shared `campaign_brief`;
+- **Test a campaign:** the browser test (outbound, the campaign brief) and
+  `POST /voip/campaigns/{id}/test-call` (`dial(test=True)`). Neither has a campaign item, a CRM
+  lookup or a dial lock, and neither counts.
+
+**Fixed along the way:** a browser test rejected short transfer numbers (`201`), so a campaign
+test never showed the transfer. `build_session` now treats the browser transport like SIP for
+the transfer number, since it is only simulated there.
+
 ## What was found in the code before building
 1. **The dialler stalled with the CRM off.** `_dial_item` ran `crm.lookup` first and returned
    "stop" when it wasn't OK, which is always the case with the CRM off. Upload items now go

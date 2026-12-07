@@ -318,11 +318,15 @@ def test_outreach_prompt_script_budget_and_transfer_target(crm_off):
             retrieve=kb)
     system = brain._system([])
     assert brain.outreach and brain.can_transfer
-    assert OUTREACH_RULES in system and "never state pay, hours" in system
+    assert OUTREACH_RULES in system and "you don't\n  have those details" in system
     assert "SCRIPT (the campaign owner's outreach script" in system and "care roles near you" in system
     assert "Kingsbury" not in system                    # the global template is not used here
-    assert brain.fields is None or not brain.fields.specs                     # nothing holds the call open
-    assert session.greeting.lower().startswith(("hi", "hello")) and "Sarah" in session.greeting
+    assert [s.name for s in brain.fields.specs] == ["caller_name"]             # optional, never holds it open
+    assert not any(s.required for s in brain.fields.specs)
+    assert session.greeting.startswith("Good ") and "AI assistant" in session.greeting and "Sarah" in session.greeting
+    brain.sentences_said = 20
+    assert "SENTENCE BUDGET" not in brain._system([])    # no cap unless the campaign sets one
+    brain.max_sentences = 6
     brain.sentences_said = 4
     assert "SENTENCE BUDGET: 4 said, 2 left" in brain._system([])
     brain.sentences_said = 6

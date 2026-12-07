@@ -324,7 +324,11 @@ function RunChecks() {
   );
 }
 
-export function TestCall({ contacts }: { contacts?: { id: number; name: string }[] }) {
+export function TestCall({ contacts, campaign }: {
+  contacts?: { id: number; name: string }[];
+  /** Test a campaign: an outbound call as if this person answered (nothing is dialled or counted). */
+  campaign?: { id: number; person: string };
+}) {
   const [state, setState] = useState<"idle" | "live" | "ended">("idle");
   const [lines, setLines] = useState<Line[]>([]);
   const [text, setText] = useState("");
@@ -384,11 +388,20 @@ export function TestCall({ contacts }: { contacts?: { id: number; name: string }
     sock.binaryType = "arraybuffer";
     ws.current = sock;
     let opened = false;
-    sock.onopen = () => { opened = true; sock.send(JSON.stringify({ type: "start", voice, contact_id: contact ? Number(contact) : null })); };
+    sock.onopen = () => {
+      opened = true;
+      sock.send(JSON.stringify(campaign
+        ? { type: "start", voice, campaign_id: campaign.id, name: campaign.person }
+        : { type: "start", voice, contact_id: contact ? Number(contact) : null }));
+    };
     sock.onmessage = (ev) => {
       if (typeof ev.data !== "string") { play(ev.data as ArrayBuffer); return; }
       const m = JSON.parse(ev.data);
-      if (m.type === "started") { started = true; add({ who: "note", text: m.contact ? `test call as ${m.contact}` : "test call started" }); }
+      if (m.type === "started") {
+        started = true;
+        add({ who: "note", text: m.campaign ? `campaign test: you are ${m.campaign}, who just answered the phone`
+          : m.contact ? `test call as ${m.contact}` : "test call started" });
+      }
       else if (m.type === "turn") { if (m.speaker === "agent") setThinking(false); add({ who: m.speaker === "agent" ? "agent" : "caller", text: m.text }); }
       else if (m.type === "thinking") setThinking(true);
       else if (m.type === "events") setThinking(false);
@@ -455,8 +468,10 @@ export function TestCall({ contacts }: { contacts?: { id: number; name: string }
   };
 
   return (
-    <Card title="Test call in the browser"
-      description={`Talk to the phone agent exactly as a caller would (same greeting, playbook, knowledge and tools), without a phone line. Type as the caller${canMic ? " or talk into your microphone" : ""}.`}>
+    <Card title={campaign ? "Test this campaign in the browser" : "Test call in the browser"}
+      description={campaign
+        ? `The agent rings "${campaign.person}" with this campaign's opening line and script, and you answer as them. Type${canMic ? " or talk" : ""} as the person; try "this is the wrong person", "I'm not looking for a job" or "I'm happy where I am". Nothing is dialled, locked or counted.`
+        : `Talk to the phone agent exactly as a caller would (same greeting, playbook, knowledge and tools), without a phone line. Type as the caller${canMic ? " or talk into your microphone" : ""}.`}>
       {!canMic && (
         <p className="dim small"><MicOff size={12} aria-hidden /> Browsers only allow the microphone on HTTPS (or
           on <span className="mono">localhost</span>), so it is off on this address; typing works. To talk: run{" "}
@@ -470,12 +485,12 @@ export function TestCall({ contacts }: { contacts?: { id: number; name: string }
           <label className="check" title={canMic ? "" : "needs HTTPS or localhost"}>
             <input type="checkbox" checked={useMic && canMic} disabled={!canMic} onChange={(e) => setUseMic(e.target.checked)} />
             Talk with my microphone</label>
-          {contacts && contacts.length > 0 && (
+          {!campaign && contacts && contacts.length > 0 && (
             <select value={contact} onChange={(e) => setContact(e.target.value)} aria-label="Call as" style={{ width: "auto", minWidth: 200 }}>
               <option value="">As an unknown caller</option>
               {contacts.map((c) => <option key={c.id} value={c.id}>As {c.name || `contact ${c.id}`}</option>)}
             </select>)}
-          <Button variant="primary" icon={Phone} onClick={start}>Start test call</Button>
+          <Button variant="primary" icon={Phone} onClick={start}>{campaign ? "Start campaign test" : "Start test call"}</Button>
         </div>
       ) : (
         <div className="row wrap" style={{ gap: 8 }}>
@@ -487,12 +502,12 @@ export function TestCall({ contacts }: { contacts?: { id: number; name: string }
           {mic && <Badge tone="ok">Listening: just talk</Badge>}
         </div>
       )}
-      {state !== "live" && <RunChecks />}
+      {state !== "live" && !campaign && <RunChecks />}
       {lines.length > 0 && (
         <div ref={box} className="transcript mt-3" aria-live="polite">
           {lines.map((l, i) => l.who === "note"
             ? <div key={i} className="dim xsmall">{l.text}</div>
-            : <div key={i} className={`turn ${l.who}`}><b>{l.who === "agent" ? "Agent" : "You"}:</b> {l.text}</div>)}
+            : <div key={i} className={`turn ${l.who}`}><b>{l.who === "agent" ? "Agent" : campaign ? campaign.person : "You"}:</b> {l.text}</div>)}
           {thinking && state === "live" && <div className="dim xsmall">… the agent is thinking</div>}
         </div>
       )}
@@ -504,7 +519,7 @@ export function TestCall({ contacts }: { contacts?: { id: number; name: string }
       )}
       {state === "live" && (
         <div className="row" style={{ gap: 6, marginTop: 8 }}>
-          <input className="grow" value={text} placeholder="Say something as the caller…" autoFocus aria-label="Say as the caller"
+          <input className="grow" value={text} placeholder={campaign ? `Answer as ${campaign.person}…` : "Say something as the caller…"} autoFocus aria-label="Say as the caller"
             onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") send(); }} />
           <Button variant="primary" icon={Send} disabled={!text.trim()} onClick={send} aria-label="Send">Send</Button>
         </div>

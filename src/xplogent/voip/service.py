@@ -81,6 +81,68 @@ def identity_line(v: dict[str, Any]) -> str:
     return f"Hi, this is {{company}}'s AI assistant{recorded}. Am I speaking with {{first_name}}?"
 
 
+DEFAULT_OPENING = "Good {time_of_day}, may I speak with [Candidate Name] please?"
+_GREETING_WORD = re.compile(r"^\s*(good\s+(?:morning|afternoon|evening)(?:\s*/\s*(?:morning|afternoon|evening))*"
+                            r"|hello|hi|hiya)\b[\s,!.]*", re.I)
+
+
+def time_of_day(v: dict[str, Any], now: Any = None) -> str:
+    """morning / afternoon / evening, in the calling-hours time zone."""
+    from datetime import datetime
+
+    from xplogent.voip import hours
+
+    tz, _ = hours._zone(v, None)
+    hour = (now or datetime.now(tz)).astimezone(tz).hour
+    return "morning" if hour < 12 else "afternoon" if hour < 18 else "evening"
+
+
+def render_script(text: str, *, full_name: str = "", first_name: str = "", agent_name: str = "",
+                  company: str = "our company", tod: str = "day") -> str:
+    """A campaign script as the owner writes it: [Candidate Name], [Name], [Your Name] and
+    "Good morning/afternoon" become this call's words. [Your Name] always says it is an AI
+    assistant, so the disclosure stays true wherever the script puts it."""
+    who = full_name or first_name or "the person who registered with us"
+    me = f"{agent_name}, {company}'s AI assistant" if agent_name else f"{company}'s AI assistant"
+    out = text or ""
+    out = re.sub(r"good\s+morning\s*/\s*afternoon(?:\s*/\s*evening)?", f"Good {tod}", out, flags=re.I)
+    for pattern, value in ((r"\[\s*candidate'?s?\s+name\s*\]", who),
+                           (r"\[\s*your\s+name\s*\]", me),
+                           (r"\[\s*(?:first\s+)?name\s*\]", first_name or who)):
+        out = re.sub(pattern, lambda _m, v=value: v, out, flags=re.I)
+    for key, value in (("time_of_day", tod), ("candidate", who), ("first_name", first_name or who),
+                       ("agent_name", agent_name or me), ("company", company)):
+        out = out.replace("{{" + key + "}}", value).replace("{" + key + "}", value)
+    return out
+
+
+def outreach_opening(v: dict[str, Any], brief: dict[str, Any], now: Any = None) -> str:
+    """An uploaded-list campaign's first line, with the AI (and recording) disclosure always in
+    it: "Good afternoon, this is Emma, Acme's AI assistant, on a recorded line. May I speak
+    with Sarah Khan please?"."""
+    cand = brief.get("candidate") or {}
+    full = str(cand.get("name") or "").strip()
+    first = str(cand.get("first_name") or (full.split() or [""])[0])
+    company = str(v.get("company") or "our company")
+    agent = str(brief.get("agent_name") or "").strip()
+    text = render_script(str(brief.get("opening") or "").strip() or DEFAULT_OPENING, full_name=full,
+                         first_name=first, agent_name=agent, company=company, tod=time_of_day(v, now))
+    recorded = recording_enabled(v)
+    if "ai assistant" not in text.lower():
+        me = f"{agent}, {company}'s AI assistant" if agent else f"{company}'s AI assistant"
+        clause = f"this is {me}{', on a recorded line' if recorded else ''}"
+        m = _GREETING_WORD.match(text)
+        if m:
+            rest = text[m.end():].strip()
+            greet = " ".join(m.group(1).split())
+            text = f"{greet[0].upper()}{greet[1:]}, {clause}." + (f" {rest[0].upper()}{rest[1:]}" if rest else "")
+        else:
+            text = f"Hello, {clause}. {text}"
+    elif recorded and "record" not in text.lower():
+        text = f"{text} This call is recorded."
+    return text
+
+
 def render_template(text: str, variables: dict[str, Any]) -> str:
     """Fill ``{{name}}`` / ``{name}`` placeholders from ``variables`` (C9 dynamic
     variables). Unknown placeholders are left untouched so a typo is visible in
@@ -104,6 +166,10 @@ def opening_greeting(v: dict[str, Any], info: dict[str, Any], contact: dict[str,
     realtime_mode = str(v.get("mode") or "cascaded") == "realtime"
     out_cfg = v.get("outbound") or {}
     first_name = variables.get("first_name") or (str((contact or {}).get("name") or "").split() or [""])[0]
+    brief = info.get("brief") if isinstance(info.get("brief"), dict) else {}
+    if is_outbound(info) and brief.get("source") == "upload":
+        # The campaign's own opening line (the disclosure is put in if it isn't there).
+        return outreach_opening(v, brief), first_name
     if is_outbound(info) and out_cfg.get("identity_check", True) and first_name and not realtime_mode:
         # Privacy: who are we speaking to, before any word about a job or an application.
         line = str(out_cfg.get("identity_line") or "").strip() or identity_line(v)
@@ -422,8 +488,10 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
     # number, short to-the-point rules, no required fields, nothing from or to the CRM.
     outreach = is_outbound(info) and brief.get("source") == "upload"
     transfer_target = str(brief.get("transfer_to") or "") if outreach else ""
+    # A browser test only simulates the hand-over: an extension or queue number counts, as on SIP.
+    xfer_transport = "sip" if str(info.get("transport", "")) == "browser" else str(info.get("transport", ""))
     can_transfer = transfer is not None and bool(
-        resolve_transfer_number(v, transfer_target, transport=str(info.get("transport", ""))))
+        resolve_transfer_number(v, transfer_target, transport=xfer_transport))
     variables = call_variables(v, info, contact, customer)
     template = None if outreach else get_template(v.get("template"))
     if template and template["direction"] != ("outbound" if is_outbound(info) else "inbound"):
@@ -433,11 +501,21 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
     trained = load_playbook()
     # A template's script leads; what the training calls taught is added to it, never dropped.
     if outreach:
-        playbook_text, training_text = str(brief.get("campaign_script") or ""), trained
+        cand = brief.get("candidate") or {}
+        playbook_text = render_script(
+            str(brief.get("campaign_script") or ""), full_name=str(cand.get("name") or ""),
+            first_name=str(cand.get("first_name") or ""), agent_name=str(brief.get("agent_name") or ""),
+            company=str(v.get("company") or "our company"), tod=time_of_day(v))
+        training_text = trained
     else:
         playbook_text, training_text = (template["playbook"], trained) if template else (trained, "")
     field_configs = list(template["fields"]) if template else []
-    if not outreach:                      # required fields would hold a 4–6 sentence call open
+    if outreach:
+        # Only an optional name (when someone else answers): required fields would hold a short
+        # outreach call open.
+        field_configs = [{"name": "caller_name", "required": False,
+                          "label": "only if someone other than the candidate answered: their name"}]
+    else:
         field_configs += list(v.get("fields") or [])
     brain = CallBrain(provider, persona=render_template(persona, variables),
                       playbook=render_template(playbook_text, variables),
@@ -448,6 +526,7 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
     from xplogent.voip import callbacks as cb
 
     brain.outreach = outreach
+    brain.max_sentences = int(brief.get("max_sentences") or 0) if outreach else 0
     brain.context_query = call_context_query(v, brief, contact)
     start_name = str((contact or {}).get("name") or ((brief.get("candidate") or {}).get("name")) or "")
     if start_name:

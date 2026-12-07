@@ -371,19 +371,49 @@ Then upload the file on the campaign's card and switch the campaign on.
 - **The result:** shows how many were added, how many duplicates were skipped (in the file, or
   already in the campaign), and the rows with a bad number (row number and reason).
 
-**The calls** are short outreach calls of 4–6 sentences in all:
-1. The agent checks it's the right person (by first name).
-2. It says why it's calling, from your script.
-3. It asks the script's questions.
+**The script.** Each campaign has an agent name, an opening line and a script. Write the script
+as you would for a person:
+- what to say once they answer;
+- the question to ask;
+- the replies to what people usually say, written as **If they say "…": "…"**.
 
-Then it acts on the answer:
+"Use the example (Kingsbury nurses)" loads one. These placeholders are filled on every call:
+
+| You write | The caller hears |
+| --- | --- |
+| `[Candidate Name]` | their full name from the list |
+| `[Name]` | their first name |
+| `[Your Name]` | the agent's name as the AI assistant ("Emma, Kingsbury Personnel's AI assistant") |
+| `Good morning/afternoon` | good morning, afternoon or evening, by the clock in the calling-hours time zone |
+
+**The opening line** (default "Good morning/afternoon, may I speak with [Candidate Name]
+please?") always carries the AI and recording disclosure. If your line doesn't say it, it's put
+in after the greeting: "Good afternoon, this is Emma, Kingsbury Personnel's AI assistant, on a
+recorded line. May I speak with Sarah Khan please?". The campaign card shows the line exactly as
+it will be heard.
+
+**The call:**
+- **It's them:** the agent follows the script step by step with one question at a time. Each
+  reply is one or two short sentences, it never repeats itself, and it answers objections with
+  the script's own lines.
+- **Someone else answers:** it never mentions the candidate's CV or details. It asks the
+  person's name (it shows in the CDR) and offers the same opportunity to them.
 - **Interested:** put through to the campaign's transfer number.
 - **Wants a call back:** a time is agreed and booked **for a recruiter**.
-- **Not interested:** a polite end.
+- **Still not interested:** a polite end.
+- **Questions:** questions about the company are answered from the knowledge base. Job questions
+  (pay, hours, location, employer, start date) go to a colleague, by transfer. Nothing is
+  invented or promised.
+- **Call length:** there is no limit on total length unless you set **Most sentences per call**.
 
-The agent has no job data in this mode. It never states pay, hours, the employer or a start
-date, and promises nothing. A job question is put through to a colleague. A general question
-about the company may be answered from the knowledge base.
+**Test a campaign** (Campaigns → Test a campaign, or **Test** on a campaign's card):
+- **In the browser:** the agent rings the name you choose with the real opening line, script,
+  knowledge base and transfer number. You answer by typing or talking. Try "this is the wrong
+  person", "I'm not looking for a job" or "I'm happy where I am".
+- **Call my phone:** rings one of your saved test numbers on the campaign's line.
+- **What a test never does:** it takes no dial lock, isn't counted, never changes anyone on the
+  list, and isn't limited to two calls a day. Tests are marked as test calls, so the CDR shows
+  them only with "Include test calls".
 
 **Retries:** no answer, busy and voicemail are tried again with the campaign's retry policy, but
 never more than **twice in one calendar day** per person (calling-hours time zone). A third try

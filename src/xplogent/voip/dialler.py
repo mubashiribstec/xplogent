@@ -114,6 +114,27 @@ def is_upload(campaign: dict[str, Any]) -> bool:
 UPLOAD_DIALS_PER_DAY = 2                   # an uploaded contact is rung at most twice a day
 
 
+def campaign_brief(c: dict[str, Any], base: dict[str, Any] | None = None, *, test: bool = False) -> dict[str, Any]:
+    """What a call from this campaign knows: the person (``base``), the campaign's limits and,
+    for an uploaded list, its script, opening line, agent name and transfer number. Used for
+    real dials and for tests (``test``: no campaign item, so nothing on the list changes)."""
+    b: dict[str, Any] = {**(base or {}), "campaign_id": c["id"],
+                         "max_call_seconds": int(c.get("max_call_seconds") or (240 if is_upload(c) else 480)),
+                         "per_call_cost_cap": float(c.get("per_call_cost_cap") or 0)}
+    if is_upload(c):
+        b.update(source="upload", no_crm=True, campaign_script=str(c.get("script") or ""),
+                 transfer_to=str(c.get("transfer_to") or ""), agent_name=str(c.get("agent_name") or ""),
+                 opening=str(c.get("opening") or ""), max_sentences=int(c.get("max_sentences") or 0))
+    else:
+        b.setdefault("sale", c.get("sale") or {})
+        b.setdefault("sale_id", c.get("sale_id"))
+    if test:
+        b["test_campaign"] = True
+        for key in ("campaign_item_id", "attempt", "final_attempt", "lock_token"):
+            b.pop(key, None)
+    return b
+
+
 def enable_problem(cfg: Config, campaign: dict[str, Any]) -> str:
     """Why this campaign can't be switched on ("" = it can)."""
     upload = is_upload(campaign)
@@ -363,11 +384,8 @@ class Dialler:
                     return self._skip(cfg, item, f"registered with {reg.upper()}")
         p = policy(c)
         attempt = int(item["attempts"]) + 1
-        brief = {**item["brief"], "source": "upload", "no_crm": True, "campaign_id": c["id"],
-                 "campaign_item_id": item["id"], "attempt": attempt, "final_attempt": attempt >= p["max_attempts"],
-                 "max_call_seconds": int(c.get("max_call_seconds") or 240),
-                 "per_call_cost_cap": float(c.get("per_call_cost_cap") or 0),
-                 "campaign_script": str(c.get("script") or ""), "transfer_to": str(c.get("transfer_to") or "")}
+        brief = {**campaign_brief(c, item["brief"]), "campaign_item_id": item["id"], "attempt": attempt,
+                 "final_attempt": attempt >= p["max_attempts"]}
         with Store(cfg.db_path) as store:
             store.update_item(item["id"], {"state": "dialling", "attempts": attempt, "brief": brief,
                                            "skip_reason": ""})

@@ -292,6 +292,9 @@ _MIGRATIONS = [
     ("campaigns", "source", "TEXT DEFAULT 'crm'"),     # crm (a vacancy's CRM candidates) | upload (a list)
     ("campaigns", "script", "TEXT DEFAULT ''"),        # upload campaigns: the owner's outreach script
     ("campaigns", "transfer_to", "TEXT DEFAULT ''"),   # who an interested person is put through to
+    ("campaigns", "agent_name", "TEXT DEFAULT ''"),    # what [Your Name] becomes in the script
+    ("campaigns", "opening", "TEXT DEFAULT ''"),       # the first line ("Good {time_of_day}, may I speak with…")
+    ("campaigns", "max_sentences", "INTEGER DEFAULT 0"),   # 0 = no cap (short replies, follow the script)
     ("scheduled_callbacks", "who", "TEXT DEFAULT 'ai'"),   # ai (dialled for us) | recruiter (a person dials)
     ("scheduled_callbacks", "name", "TEXT DEFAULT ''"),
     ("calls", "caller_name", "TEXT DEFAULT ''"),  # CDR: who it was (record, CRM, or the name they gave)
@@ -1130,7 +1133,7 @@ class Store:
     _CAMPAIGN_FIELDS = ("name", "sale_id", "sale", "template", "line", "enabled", "max_concurrent",
                         "calls_per_min", "radius_km", "retry_policy", "daily_cost_cap", "per_call_cost_cap",
                         "max_call_seconds", "consent_basis", "cold_signoff", "paused_reason",
-                        "source", "script", "transfer_to")
+                        "source", "script", "transfer_to", "agent_name", "opening", "max_sentences")
 
     def _campaign_row(self, row: Any) -> dict[str, Any]:
         d = dict(row)
