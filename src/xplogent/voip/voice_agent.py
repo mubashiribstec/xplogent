@@ -450,16 +450,24 @@ class DeepgramAgentSession(RealtimeSession):
     async def _send_new_notes(self) -> None:
         """Supervisor notes and the wrap-up note given since the prompt was sent. Deepgram's
         ``UpdatePrompt`` adds to the prompt (it does not replace it), so only the new notes go."""
-        notes = list(getattr(self.brain, "notes", []) or [])
-        sent = getattr(self, "_notes_sent", 0)
-        if len(notes) <= sent or self._ws is None:
-            return
-        self._notes_sent = len(notes)
-        text = "\n".join(f"- {n}" for n in notes[sent:])
-        with contextlib.suppress(Exception):
-            await self._send({"type": "UpdatePrompt",
-                              "prompt": f"\n\nSUPERVISOR INSTRUCTIONS (follow these from now on):\n{text}"})
-        self.event("prompt_updated", text[:120])
+        lock = getattr(self, "_notes_lock", None)
+        if lock is None:
+            lock = self._notes_lock = asyncio.Lock()
+        async with lock:                 # the keep-alive and a caller turn never send them twice
+            notes = list(getattr(self.brain, "notes", []) or [])
+            sent = getattr(self, "_notes_sent", 0)
+            if len(notes) <= sent or self._ws is None:
+                return
+            text = "\n".join(f"- {n}" for n in notes[sent:])
+            try:
+                await self._send({"type": "UpdatePrompt",
+                                  "prompt": f"\n\nSUPERVISOR INSTRUCTIONS (follow these from now on):\n{text}"})
+            except Exception as exc:  # noqa: BLE001 - kept: the next caller turn or keep-alive retries
+                _log.warning("supervisor note not sent to the Voice Agent yet (%s): will retry", exc)
+                self.event("prompt_update_failed", f"{type(exc).__name__}: {exc}"[:120])
+                return
+            self._notes_sent = len(notes)        # only once Deepgram has it
+            self.event("prompt_updated", text[:120])
 
     async def _barge_in(self) -> None:
         if self._ws is None:

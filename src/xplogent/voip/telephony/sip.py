@@ -710,6 +710,10 @@ class SipTrunk(asyncio.DatagramProtocol):
         crm_lookup = await self._crm_lookup(ident)            # while it rings; 1.5 s at most
         if call.state == "ended":                              # the caller gave up (CANCEL)
             return
+        # Audio sent while it rang (early media, the far end's ringback or hold music) is not
+        # the caller speaking: drop it now. What arrives after the answer (a "Hello?" before
+        # the ACK) is kept, so this happens here and not at session start.
+        call.rtp.flush_inbox()
         ok = self._reply(req, addr, 200, "OK", to_tag=call.local_tag,
                          body=build_sdp(self.contact_ip, call.rtp.port, (codec,), dtmf_pt=call.rtp.dtmf_pt))
         call.state = "confirmed"
@@ -745,6 +749,7 @@ class SipTrunk(asyncio.DatagramProtocol):
     async def _open_rtp(self, codec: int, sdp: dict[str, Any], peer: tuple[str, int] | None = None) -> RtpStream:
         rtp = RtpStream(codec)
         rtp.policy = self.s.rtp_source
+        rtp.signal_hosts = {peer[0]} if peer else set()     # always allowed (media relayed by the PBX)
         rtp.allowed_hosts = {h for h in (sdp.get("ip"), peer[0] if peer else None) if h}
         last: Exception | None = None
         for _ in range(8):

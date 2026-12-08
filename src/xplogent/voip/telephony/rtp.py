@@ -22,6 +22,7 @@ _log = get_logger("voip.rtp")
 
 # ── RTP ──────────────────────────────────────────────────────────────────────
 FRAME = 160          # 20 ms of 8 kHz G.711
+RELATCH_GRACE_S = 1.0   # after new SDP, only the answered address may latch for this long
 SILENCE = {PCMU: b"\xff" * FRAME, PCMA: b"\xd5" * FRAME}
 
 
@@ -64,6 +65,9 @@ class RtpStream(asyncio.DatagramProtocol):
         # "any" = the first packet from anywhere (the old behaviour, for odd NAT setups).
         self.policy = "dialog"
         self.allowed_hosts: set[str] = set()
+        self.signal_hosts: set[str] = set()       # the call's signalling peer (always allowed)
+        self._expect: tuple[str, int] | None = None
+        self._expect_until = 0.0
         self.rejected = 0                         # packets dropped: wrong source
         self.transport: asyncio.DatagramTransport | None = None
         self.port = 0
@@ -99,9 +103,16 @@ class RtpStream(asyncio.DatagramProtocol):
         self._tasks = [asyncio.create_task(self._send_loop()), asyncio.create_task(self._recv_loop())]
 
     def renegotiate(self, ip: str, port: int) -> None:
-        """New SDP from the dialog (a re-INVITE): send there, and learn the source again."""
+        """New SDP (the answer, or a re-INVITE): send there and learn the source again.
+
+        The allowed sources become the new address plus the signalling peer: an earlier
+        address (an early-media / ringback box, or the old offer) is dropped. For a short
+        grace period only the exact new address may latch, so a late ringback packet from
+        another allowed host can't win the race against the real media. (Ringback from the
+        very same host and port as the answer can't be told apart from it.)"""
         self.remote, self.latched = (ip, int(port)), False
-        self.allowed_hosts.add(ip)
+        self.allowed_hosts = {ip} | set(self.signal_hosts)
+        self._expect, self._expect_until = (ip, int(port)), time.monotonic() + RELATCH_GRACE_S
 
     def flush_inbox(self) -> int:
         """Drop audio received before the call was answered (ringback / early media): it
@@ -124,6 +135,9 @@ class RtpStream(asyncio.DatagramProtocol):
             return False
         if self.policy == "dialog" and self.allowed_hosts and src[0] not in self.allowed_hosts:
             return False
+        if self._expect is not None and src != self._expect and src[0] != self._expect[0] \
+                and time.monotonic() < self._expect_until:
+            return False          # just renegotiated: give the answered address the first word
         self.remote, self.latched = src, True
         return True
 

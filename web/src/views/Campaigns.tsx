@@ -479,7 +479,11 @@ export function TpsCard({ toast }: { toast: Toaster }) {
     .catch(() => {});
   useEffect(() => { load(); }, []);
   if (!cfg) return null;
-  const save = async (tps: Record<string, any>) => { await patchConfig({ voip: { tps } }); toast("saved", "success"); load(); };
+  const save = async (tps: Record<string, any>) => {
+    try { await patchConfig({ voip: { tps } }); toast("saved", "success"); }
+    catch (e) { toast(`Could not save: ${errText(e)}`, "error"); }
+    load();                                     // show what is actually stored
+  };
   return (
     <div className="card">
       <h3>TPS screening</h3>
@@ -511,4 +515,8 @@ export function TpsCard({ toast }: { toast: Toaster }) {
         See docs/voip.md for wiring a provider with another format.</p>
     </div>
   );
+}
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }

@@ -44,8 +44,8 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
       localStorage.setItem("xplogent_onboarded", "1");
       toast("You're all set!", "success");
       onDone();
-    } catch {
-      toast("Could not save settings", "error");
+    } catch (e) {
+      toast(`Could not save settings${e instanceof Error && e.message ? `: ${e.message}` : ""}`, "error");
     } finally { setBusy(false); }
   };
 

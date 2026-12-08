@@ -450,6 +450,7 @@ class CallBrain:
         self.sentences_said = 1         # ours so far, the opening line counted
         self.max_sentences = 0          # outreach: 0 = no cap (follow the script, short replies)
         self._turn: _Turn | None = None
+        self._unrecorded: list[str] | None = None   # sentences said since the last recorded round
         self._producers: set[asyncio.Task] = set()
         self.paused = False             # a person is handling the call: the AI stays quiet
 
@@ -500,9 +501,13 @@ class CallBrain:
     def interrupted(self, heard: str) -> None:
         """The caller cut this reply off: the model's memory keeps what was spoken, marked, so
         the next turn neither repeats it nor assumes the caller heard the end."""
-        if heard.strip():
-            self.history.append(Message(role=Role.ASSISTANT, content=heard.strip() + " …"))
-            self.cut_off = heard.strip()
+        # Rounds that finished are in history already (_finish_round): only the words said
+        # since then are added, else a turn cut off in its second round repeats the first.
+        fresh = " ".join(self._unrecorded).strip() if self._unrecorded is not None else heard.strip()
+        self._unrecorded = []
+        if fresh:
+            self.history.append(Message(role=Role.ASSISTANT, content=fresh + " …"))
+            self.cut_off = fresh
 
     # -- prompt -----------------------------------------------------------------
     def _system(self, knowledge: list[str]) -> str:
@@ -712,6 +717,7 @@ class CallBrain:
         # "don't call me again" said over our goodbye still lands on the do-not-call list.
         turn = _Turn()
         self._turn = turn
+        self._unrecorded = []
         queue: asyncio.Queue = asyncio.Queue()
         producer = asyncio.create_task(self._produce(system, blocked_turn, queue, turn))
         self._producers.add(producer)
@@ -727,6 +733,7 @@ class CallBrain:
                     self._finish_round(item)      # everything before it has been said
                     continue
                 self.sentences_said += 1
+                self._unrecorded.append(item)
                 yield item
         finally:
             if not self._redirected_this_turn:
@@ -758,6 +765,7 @@ class CallBrain:
     def _finish_round(self, end: _RoundEnd) -> None:
         """A round's words have all been said: run its acting tools, then remember the round
         (assistant message and every tool result, in order)."""
+        self._unrecorded = []
         msg = end.message
         if not msg.tool_calls:
             if msg.content:

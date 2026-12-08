@@ -30,7 +30,9 @@ export function CallAgentCard({ toast, onChange }: { toast: Toaster; onChange: (
   if (!info) return null;
 
   const save = async (voip: Record<string, any>, note = "saved") => {
-    await patchConfig({ voip }); toast(note, "success"); load(); onChange();
+    try { await patchConfig({ voip }); toast(note, "success"); }
+    catch (e) { toast(`Could not save: ${e instanceof Error ? e.message : String(e)}`, "error"); }
+    load(); onChange();                         // show what is actually stored
   };
   const test = async () => {
     setBusy(true); setMsg(null); setV2(null);

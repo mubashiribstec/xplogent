@@ -59,7 +59,10 @@ export function Settings() {
   useEffect(() => { reload(); getStatus().then((s) => setCaps(s.capabilities)).catch(() => {}); }, []);
 
   const flash = (m: string) => toast(m, /fail|couldn|could not|error/i.test(m) ? "error" : "success");
-  const save = async (updates: Record<string, any>) => { await patchConfig(updates); flash("saved"); };
+  const save = async (updates: Record<string, any>) => {
+    try { await patchConfig(updates); flash("saved"); }
+    catch (e) { flash(`Could not save: ${e instanceof Error ? e.message : String(e)}`); }
+  };
 
   const tabs = [
     { id: "models" as Section, label: "Models", icon: Cpu },

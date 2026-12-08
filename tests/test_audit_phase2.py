@@ -6,6 +6,7 @@ import asyncio
 import time
 
 from tests.test_dialler import mock  # noqa: F401 - fixture
+from tests.test_sip import rig  # noqa: F401 - fixture
 from tests.test_standalone_campaigns import crm_off  # noqa: F401 - fixture
 from xplogent.core.config import load_config, save_user_config
 from xplogent.memory.store import Store
@@ -251,3 +252,101 @@ async def test_early_media_is_dropped_and_the_source_learnt_again_on_answer():
     assert rtp.flush_inbox() == 5
     rtp.datagram_received(pkt, ("203.0.113.9", 6002))            # the real source (NAT moved the port)
     assert rtp.remote == ("203.0.113.9", 6002) and rtp._inbox.qsize() == 1
+
+
+# ── review follow-up ─────────────────────────────────────────────────────────
+async def test_a_note_that_fails_to_send_is_kept_and_sent_once_later():
+    """A supervisor note used to be marked sent before the send, and a failure was swallowed."""
+    from tests.test_voice_agent import FakeAgent, make, until
+
+    async with FakeAgent() as fake:
+        session, *_ = make(fake.url)
+        await session.start()
+        real_send, fails = session._send, [1]
+
+        async def flaky(event):
+            if event.get("type") == "UpdatePrompt" and fails:
+                fails.pop()
+                raise ConnectionError("socket hiccup")
+            await real_send(event)
+        session._send = flaky
+        session.brain.instruct("Mention the Leeds office.")
+        await session._send_new_notes()
+        assert session._notes_sent == 0 and not fake.sent("UpdatePrompt")      # kept, not lost
+        assert any(e["kind"] == "prompt_update_failed" for e in session.timeline)   # and visible
+        await asyncio.gather(session._send_new_notes(), session._send_new_notes())   # retried, once
+        await until(lambda: len(fake.sent("UpdatePrompt")) == 1)
+        await asyncio.sleep(0.1)
+        assert len(fake.sent("UpdatePrompt")) == 1 and "Leeds office" in fake.sent("UpdatePrompt")[0]["prompt"]
+        await session.stop()
+
+
+async def test_inbound_ringing_audio_is_dropped_before_the_answer(rig, monkeypatch):  # noqa: F811
+    """Inbound early media: the buffer is cleared before the 200 OK, not left for the session."""
+    from tests.test_sip import _register, _until
+    from tests.test_sip_dialog import _call
+    from xplogent.voip.telephony import rtp as rtp_mod
+
+    trunk, pbx, _rtp, rtp_port, service = rig
+    order: list[str] = []
+    real_flush, real_reply = rtp_mod.RtpStream.flush_inbox, trunk._reply
+
+    def flush(self):
+        order.append("flush")
+        return real_flush(self)
+
+    def reply(req, addr, status, reason, **kw):
+        if req.method == "INVITE":
+            order.append(str(status))
+        return real_reply(req, addr, status, reason, **kw)
+    monkeypatch.setattr(rtp_mod.RtpStream, "flush_inbox", flush)
+    monkeypatch.setattr(trunk, "_reply", reply)
+    ua = await _register(trunk, pbx)
+    await _call(trunk, pbx, ua, rtp_port, "early-1")
+    await _until(lambda: service.active)
+    assert "flush" in order and order.index("flush") < order.index("200")
+
+
+def test_renegotiate_drops_the_old_source_and_prefers_the_answer(monkeypatch):
+    """A late ringback packet from the old address must not latch over the answered media."""
+    from xplogent.voip.telephony import rtp as rtp_mod
+
+    rtp = rtp_mod.RtpStream(0)
+    rtp.policy = "dialog"
+    rtp.signal_hosts = {"192.0.2.10"}                          # the PBX
+    rtp.allowed_hosts = {"192.0.2.10", "198.51.100.7"}         # PBX + the early-media box
+    pkt = bytes([0x80, 0]) + b"\x00" * 10 + b"\xff" * 160
+    rtp.renegotiate("203.0.113.9", 6000)
+    assert rtp.allowed_hosts == {"203.0.113.9", "192.0.2.10"}  # the ringback box is gone
+    rtp.datagram_received(pkt, ("198.51.100.7", 5004))          # late ringback: refused
+    assert not rtp.latched
+    rtp.datagram_received(pkt, ("192.0.2.10", 7000))            # another allowed host, in the grace: waits
+    assert not rtp.latched
+    rtp.datagram_received(pkt, ("203.0.113.9", 6000))           # the answered address: at once
+    assert rtp.latched and rtp.remote == ("203.0.113.9", 6000)
+    rtp.renegotiate("203.0.113.9", 6000)
+    monkeypatch.setattr(rtp_mod.time, "monotonic", lambda: rtp._expect_until + 1)
+    rtp.datagram_received(pkt, ("192.0.2.10", 7000))            # after the grace: NAT/relay may latch
+    assert rtp.latched and rtp.remote == ("192.0.2.10", 7000)
+
+
+async def test_a_turn_cut_in_its_second_round_is_not_repeated_in_history():
+    """Transcript duplication: interrupted() re-added sentences a finished round had recorded."""
+    from tests.conftest import ScriptedProvider
+    from xplogent.providers.base import Message, Role, ToolCall
+    from xplogent.voip.brain import CallBrain
+
+    brain = CallBrain(ScriptedProvider([
+        Message(role=Role.ASSISTANT, content="Let me check that.",
+                tool_calls=[ToolCall(id="1", name="record_field", arguments={"name": "x", "value": "y"})]),
+        Message(role=Role.ASSISTANT, content="The pay is twelve pounds. Shifts start at eight."),
+    ]))
+    reply = brain.respond("what's the pay?")
+    said = [await reply.__anext__(), await reply.__anext__()]  # round 1, then round 2's first sentence
+    assert said == ["Let me check that.", "The pay is twelve pounds."]
+    brain.turn_cancelled()
+    await reply.aclose()
+    brain.interrupted(" ".join(said))
+    texts = [m.content for m in brain.history if m.role == Role.ASSISTANT]
+    assert sum("Let me check that." in (t or "") for t in texts) == 1
+    assert texts[-1] == "The pay is twelve pounds. …" and brain.cut_off == "The pay is twelve pounds."
