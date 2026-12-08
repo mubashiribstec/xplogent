@@ -151,6 +151,7 @@ async def memory_compact() -> dict:
 
 @router.get("/skills/history")
 async def skills_history(limit: int = 50) -> dict:
+    limit = max(1, min(int(limit), 500))
     with Store(load_config().db_path) as store:
         out = store.skill_events(limit=limit)
     return {"events": out}

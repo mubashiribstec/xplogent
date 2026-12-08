@@ -103,6 +103,18 @@ class RtpStream(asyncio.DatagramProtocol):
         self.remote, self.latched = (ip, int(port)), False
         self.allowed_hosts.add(ip)
 
+    def flush_inbox(self) -> int:
+        """Drop audio received before the call was answered (ringback / early media): it
+        must not be replayed into speech-to-text when the session starts."""
+        dropped = 0
+        while not self._inbox.empty():
+            item = self._inbox.get_nowait()
+            if item is None:                      # the stop marker stays
+                self._inbox.put_nowait(None)
+                break
+            dropped += 1
+        return dropped
+
     def _source_ok(self, src: tuple[str, int]) -> bool:
         """Symmetric RTP, but only from a source the call's signalling vouches for: a
         stranger's packets are never treated as the caller, and can't steer our audio."""

@@ -297,6 +297,7 @@ _MIGRATIONS = [
     ("campaigns", "max_sentences", "INTEGER DEFAULT 0"),   # 0 = no cap (short replies, follow the script)
     ("scheduled_callbacks", "who", "TEXT DEFAULT 'ai'"),   # ai (dialled for us) | recruiter (a person dials)
     ("scheduled_callbacks", "name", "TEXT DEFAULT ''"),
+    ("scheduled_callbacks", "due_at", "REAL"),            # the agreed time, kept while a retry waits
     ("calls", "caller_name", "TEXT DEFAULT ''"),  # CDR: who it was (record, CRM, or the name they gave)
     ("calls", "end_reason", "TEXT DEFAULT ''"),   # CDR: how it ended (caller hung up, agent ended, no answer…)
     ("calls", "transport", "TEXT DEFAULT ''"),  # telnyx | sip | browser
@@ -1095,8 +1096,15 @@ class Store:
         self._write("UPDATE scheduled_callbacks SET status=?, detail=?, next_call_id=COALESCE(?, next_call_id), "
                     "updated_at=? WHERE id=?", (status, detail[:300], next_call_id, time.time(), callback_id))
 
-    def reschedule_callback(self, callback_id: int, at: float) -> None:
-        self._write("UPDATE scheduled_callbacks SET at=?, updated_at=? WHERE id=?", (at, time.time(), callback_id))
+    def reschedule_callback(self, callback_id: int, at: float, retry: bool = False) -> None:
+        """Move a callback. ``retry``: the same agreed time, tried again later (its lateness
+        still counts from the agreed time); otherwise a new time."""
+        if retry:
+            self._write("UPDATE scheduled_callbacks SET due_at=COALESCE(due_at, at), at=?, updated_at=? WHERE id=?",
+                        (at, time.time(), callback_id))
+        else:
+            self._write("UPDATE scheduled_callbacks SET at=?, due_at=NULL, updated_at=? WHERE id=?",
+                        (at, time.time(), callback_id))
 
     @staticmethod
     def _callback_row(row: Any) -> dict[str, Any]:
@@ -1204,6 +1212,14 @@ class Store:
         rows = self._query("SELECT COUNT(*) FROM calls WHERE started_at>=? AND json_extract("
                            "CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, '$.campaign_item_id')=?",
                            (since, int(item_id)))
+        return int(rows[0][0])
+
+    def campaign_dials_to_number_since(self, phone: str, since: float) -> int:
+        """Campaign dials (any campaign) to this number since ``since``: the daily cap is per
+        person, so the same number in two lists isn't rung twice as often."""
+        rows = self._query("SELECT COUNT(*) FROM calls WHERE test=0 AND started_at>=? AND to_number=? "
+                           "AND json_extract(CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, "
+                           "'$.campaign_item_id') IS NOT NULL", (since, phone))
         return int(rows[0][0])
 
     def get_item(self, item_id: int) -> dict[str, Any] | None:

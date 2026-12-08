@@ -353,6 +353,7 @@ async def voip_campaign_test_call(campaign_id: int, body: dict) -> dict:
 
 @router.get("/voip/campaigns/{campaign_id}")
 async def voip_campaign(campaign_id: int, limit: int = 200) -> dict:
+    limit = max(1, min(int(limit), 2000))
     cfg = load_config()
     with Store(cfg.db_path) as store:
         c = store.get_campaign(campaign_id)
@@ -449,6 +450,7 @@ async def voip_campaigns_stop_all(body: dict | None = None) -> dict:
 async def voip_callbacks(limit: int = 50) -> dict:
     """Callbacks the agent promised: the AI places its own at the agreed time; a recruiter's
     (``who: recruiter``) is for a person to dial by hand."""
+    limit = max(1, min(int(limit), 500))
     with Store(load_config().db_path) as store:
         rows = store.list_callbacks(max(1, min(limit, 200)))
     return {"callbacks": [{k: r.get(k) for k in ("id", "call_id", "phone", "via", "at", "spoken", "status",
@@ -476,6 +478,7 @@ async def voip_callback_cancel(callback_id: int) -> dict:
 @router.get("/voip/alerts")
 async def voip_alerts(limit: int = 20) -> dict:
     """Recent alerts and whether a webhook address is saved (never the address itself)."""
+    limit = max(1, min(int(limit), 200))
     from xplogent.voip import alerts
 
     return {"alerts": alerts.recent(max(1, min(limit, 200))),
@@ -710,6 +713,7 @@ async def voip_voice_agent_test() -> dict:
 
 @router.get("/voip/calls")
 async def voip_calls(limit: int = 100) -> dict:
+    limit = max(1, min(int(limit), 1000))
     with Store(load_config().db_path) as store:
         out = store.list_calls(limit)
     return {"calls": out}
@@ -736,6 +740,7 @@ def _cdr_filters(request: Request) -> dict:
 @router.get("/voip/cdr")
 async def voip_cdr(request: Request, page: int = 1, per_page: int = 50) -> dict:
     """The CDR report: every AI call, searchable and filterable, with totals."""
+    page, per_page = max(1, min(int(page), 100_000)), max(1, min(int(per_page), 500))
     per_page = max(10, min(int(per_page), 200))
     page = max(1, int(page))
     with Store(load_config().db_path) as store:
@@ -839,6 +844,7 @@ async def voip_call_debug_bundle(call_id: int):
 
 @router.get("/voip/contacts")
 async def voip_contacts(q: str = "", limit: int = 500) -> dict:
+    limit = max(1, min(int(limit), 5000))
     with Store(load_config().db_path) as store:
         out = store.list_contacts(limit, q)
         total = store.count_contacts()

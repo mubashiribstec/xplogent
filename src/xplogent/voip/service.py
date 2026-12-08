@@ -882,6 +882,14 @@ def recover_interrupted_calls(cfg: Config | None = None, live_ids: set[int] | No
     return ids
 
 
+def passing_failure(error: str) -> bool:
+    """A callback dial that failed for a reason that passes: our line or the CRM, or a
+    recruiter on the phone to the person right now."""
+    from xplogent.voip.dialler import line_fault, our_fault
+
+    return our_fault(error) or line_fault(error) or "calling this person right now" in error
+
+
 def crm_asked(brief: dict[str, Any] | None) -> bool:
     """A call the CRM's Agent call page asked for (not a campaign item)."""
     return bool(brief) and brief.get("source") == "crm_agent_call" and not brief.get("campaign_item_id")
@@ -1062,7 +1070,7 @@ class VoipService:
         done = []
         for cb in due:
             with Store(cfg.db_path) as store:
-                if now - float(cb["at"]) > 6 * 3600:      # e.g. the server was off: too late now
+                if now - float(cb.get("due_at") or cb["at"]) > 6 * 3600:      # e.g. the server was off: too late now
                     store.set_callback_status(cb["id"], "missed", "more than 6 hours late")
                     alerts.alert("callback_missed", f"A promised callback to {cb['phone']} "
                                  f"({cb['spoken']}) was missed: call them yourself.")
@@ -1076,8 +1084,18 @@ class VoipService:
                     if nxt is not None:
                         store.reschedule_callback(cb["id"], nxt.timestamp())
                         continue
+                err = str(res.get("error") or "")
+                if not res.get("ok") and passing_failure(err):
+                    # Our side or someone else on the line right now: try again in 10 minutes
+                    # (the 6-hour rule above still ends it, with an alert).
+                    store.reschedule_callback(cb["id"], now + 600, retry=True)
+                    _log.info("callback %s to %s held for 10 minutes: %s", cb["id"], cb["phone"], err[:120])
+                    continue
                 store.set_callback_status(cb["id"], "dialled" if res.get("ok") else "failed",
-                                          str(res.get("error") or res.get("state") or ""))
+                                          err or str(res.get("state") or ""))
+                if not res.get("ok"):
+                    alerts.alert("callback_failed", f"A promised callback to {cb['phone']} ({cb['spoken']}) "
+                                 f"could not be placed ({err[:120]}): call them yourself.")
             done.append({**cb, "result": res})
         return done
 

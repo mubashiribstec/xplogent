@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown, ChevronLeft, ChevronRight, Download, FileSpreadsheet, PhoneIncoming, PhoneOutgoing, RefreshCw,
 } from "lucide-react";
@@ -69,10 +69,15 @@ export function Cdr() {
       transcripts: f.transcripts, sort: f.sort, ...range };
   }, [f, query]);
 
+  const seq = useRef(0);          // only the newest search may fill the table
   const load = useCallback(() => {
+    const n = ++seq.current;
     getCdr(filters, page, f.perPage)
-      .then((r) => { if (r.ok) { setData(r); setError(""); } else setError("the report could not be loaded"); })
-      .catch(() => setError("the server is not answering"));
+      .then((r) => {
+        if (n !== seq.current) return;               // a slower, older search: dropped
+        if (r.ok) { setData(r); setError(""); } else setError("the report could not be loaded");
+      })
+      .catch(() => { if (n === seq.current) setError("the server is not answering"); });
   }, [filters, page, f.perPage]);
   useEffect(() => { load(); return visibleInterval(load, 30000); }, [load]);
   useEffect(() => {

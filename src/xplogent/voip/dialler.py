@@ -301,6 +301,15 @@ class Dialler:
             added = store.add_campaign_items(c["id"], rows)
         return {"ok": True, "added": added, "skipped": {**res["skipped"], "called_3_times_this_week": too_many}}
 
+    def _hold_for_rule(self, cfg: Config, item_id: int, attempt: int, res: dict[str, Any], now: float) -> None:
+        """The dial was refused by calling hours (e.g. the contact's own time zone) or a cost
+        cap: not an attempt, and not retried every tick (each try repeats the CRM lookup, TPS
+        check and dial lock). Calling hours: wait 30 minutes; a cost cap: an hour."""
+        wait = 1800 if res.get("hours") else 3600
+        with Store(cfg.db_path) as store:
+            store.update_item(item_id, {"state": "retry_wait", "attempts": max(0, attempt - 1),
+                                        "next_at": now + wait, "skip_reason": str(res.get("error") or "")[:160]})
+
     def _skip(self, cfg: Config, item: dict[str, Any], reason: str) -> str:
         with Store(cfg.db_path) as store:
             store.update_item(item["id"], {"state": "skipped", "skip_reason": reason})
@@ -310,6 +319,15 @@ class Dialler:
         if is_upload(c):
             return await self._dial_upload_item(cfg, c, item, now)
         phone = item["phone"]
+        if item.get("applicant_id") and item.get("last_outcome") != "callback":
+            with Store(cfg.db_path) as store:      # other campaigns may have rung them since refill
+                week = store.ai_attempts_since(int(item["applicant_id"]), now - 7 * 86400)
+            if week >= MAX_AI_ATTEMPTS_7D:
+                with Store(cfg.db_path) as store:
+                    store.update_item(item["id"], {"state": "retry_wait", "next_at": now + 86400,
+                                                   "skip_reason": f"{MAX_AI_ATTEMPTS_7D} AI calls in 7 days: "
+                                                                  "trying again tomorrow"})
+                return "held"
         found = await crm.lookup(cfg, phone, direction="outbound", sale_id=c.get("sale_id"))
         if not found["ok"]:
             return "stop"                                  # can't confirm do-not-call: don't dial
@@ -354,8 +372,7 @@ class Dialler:
         if res.get("ok"):
             return "dialled"
         if res.get("hours") or res.get("cost_cap"):           # a rule changed in between: not an attempt
-            with Store(cfg.db_path) as store:
-                store.update_item(item["id"], {"state": "queued", "attempts": attempt - 1})
+            self._hold_for_rule(cfg, item["id"], attempt, res, now)
             await crm.dial_unlock(cfg, phone, lock["lock_token"])
             return "held"
         if "do-not-call" in str(res.get("error")):
@@ -425,7 +442,9 @@ class Dialler:
             if store.is_dnc(phone):
                 return self._skip(cfg, item, "do-not-call list")
             agreed = item.get("last_outcome") == "callback"       # a time the person asked for
-            if not agreed and store.item_dials_since(item["id"], today.timestamp()) >= UPLOAD_DIALS_PER_DAY:
+            rung = max(store.item_dials_since(item["id"], today.timestamp()),
+                       store.campaign_dials_to_number_since(phone, today.timestamp()))
+            if not agreed and rung >= UPLOAD_DIALS_PER_DAY:
                 tomorrow = today + timedelta(days=1)
                 nxt = hours.next_allowed(v, None, tomorrow) or tomorrow
                 store.update_item(item["id"], {"state": "retry_wait", "next_at": nxt.timestamp(),
@@ -451,8 +470,7 @@ class Dialler:
         if res.get("ok"):
             return "dialled"
         if res.get("hours") or res.get("cost_cap"):           # a rule changed in between: not an attempt
-            with Store(cfg.db_path) as store:
-                store.update_item(item["id"], {"state": "queued", "attempts": attempt - 1})
+            self._hold_for_rule(cfg, item["id"], attempt, res, now)
             return "held"
         if "do-not-call" in str(res.get("error")):
             return self._skip(cfg, item, "do-not-call list")

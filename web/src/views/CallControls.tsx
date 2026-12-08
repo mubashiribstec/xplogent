@@ -344,11 +344,12 @@ export function TestCall({ contacts, campaign }: {
   const ws = useRef<WebSocket | null>(null);
   const audio = useRef<{ ctx: AudioContext; next: number; sources: AudioBufferSourceNode[] } | null>(null);
   const micStop = useRef<(() => void) | null>(null);
+  const live = useRef(0);          // the running call's number; 0 = none (a late mic grant is let go)
   const box = useRef<HTMLDivElement>(null);
   const canMic = typeof window !== "undefined" && window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
   const [useMic, setUseMic] = useState(canMic);
   useEffect(() => { box.current?.scrollTo({ top: box.current.scrollHeight }); }, [lines.length]);
-  useEffect(() => () => { ws.current?.close(); micStop.current?.(); audio.current?.ctx.close(); }, []);
+  useEffect(() => () => { live.current = 0; ws.current?.close(); micStop.current?.(); audio.current?.ctx.close(); }, []);
 
   const add = (l: Line) => setLines((ls) => [...ls, l]);
   const play = (buf: ArrayBuffer) => {
@@ -374,6 +375,11 @@ export function TestCall({ contacts, campaign }: {
 
   const start = () => {
     setLines([]); setState("live"); setThinking(false);
+    ws.current?.close();                                   // never two calls from one panel
+    micStop.current?.(); micStop.current = null;
+    audio.current?.ctx.close().catch(() => undefined);     // one AudioContext per call, not one more each time
+    audio.current = null;
+    const callNo = live.current = Date.now();
     if (voice || useMic) {
       // Created and resumed inside the click, so the browser lets it play.
       const ctx = new AudioContext();
@@ -382,7 +388,7 @@ export function TestCall({ contacts, campaign }: {
     }
     // Asking here (still inside the click) is what makes the browser show its
     // microphone prompt; a refusal leaves the call running as text.
-    if (useMic && canMic) startMic().catch((e) => add({ who: "note", text: `⚠ microphone: ${micError(e)}` }));
+    if (useMic && canMic) startMic(callNo).catch((e) => add({ who: "note", text: `⚠ microphone: ${micError(e)}` }));
     let started = false;
     const sock = new WebSocket(wsUrl(`/ws/voip/test?${wsTokenParam().slice(1)}`));
     sock.binaryType = "arraybuffer";
@@ -404,9 +410,8 @@ export function TestCall({ contacts, campaign }: {
       }
       else if (m.type === "turn") { if (m.speaker === "agent") setThinking(false); add({ who: m.speaker === "agent" ? "agent" : "caller", text: m.text }); }
       else if (m.type === "thinking") setThinking(true);
-      else if (m.type === "events") setThinking(false);
       else if (m.type === "voice_failed") add({ who: "note", text: `⚠ voice failed: ${m.error} — continuing as text. Check the voice under Speech (or untick "play the agent's voice").` });
-      else if (m.type === "events") m.items.forEach((e: string) => add({ who: "note", text: `🔧 ${e}` }));
+      else if (m.type === "events") { setThinking(false); (m.items ?? []).forEach((e: string) => add({ who: "note", text: `🔧 ${e}` })); }
       else if (m.type === "clear") clearAudio();
       else if (m.type === "transfer") add({ who: "note", text: `📞 the agent transfers the call${m.to ? ` to ${m.to}` : ""} (${m.reason || "no reason"})` });
       else if (m.type === "hangup") add({ who: "note", text: "📴 the agent hung up" });
@@ -420,6 +425,8 @@ export function TestCall({ contacts, campaign }: {
       }
     };
     sock.onclose = (ev) => {
+      if (ws.current !== sock) return;                       // an older call's socket
+      live.current = 0;
       setState("ended"); setThinking(false); stopMic();
       if (!started) add({ who: "note", text: `⚠ the test call could not start${
         !opened ? ": the browser could not open a live connection to the server. If a reverse proxy (nginx, Apache…) is in front of Xplogent, it must pass WebSocket upgrades for /ws; check that Xplogent is running."
@@ -444,10 +451,14 @@ export function TestCall({ contacts, campaign }: {
     ? "permission denied. Allow the microphone for this site (the icon in the address bar) and start again; typing still works."
     : e?.name === "NotFoundError" ? "no microphone found." : String(e?.message || e);
   const stopMic = () => { micStop.current?.(); micStop.current = null; setMic(false); };
-  const startMic = async () => {
+  const startMic = async (callNo: number) => {
     const a = audio.current ?? { ctx: new AudioContext(), next: 0, sources: [] };
     audio.current = a;
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    if (live.current !== callNo) {                        // the call ended while the browser asked
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     const srcNode = a.ctx.createMediaStreamSource(stream);
     const proc = a.ctx.createScriptProcessor(4096, 1, 1);
     const ratio = a.ctx.sampleRate / 8000;
@@ -497,7 +508,7 @@ export function TestCall({ contacts, campaign }: {
           <Button variant="danger" icon={PhoneOff} onClick={hang}>Hang up</Button>
           {canMic ? (mic
             ? <Button icon={MicOff} onClick={stopMic}>Mic off</Button>
-            : <Button icon={Mic} onClick={() => startMic().catch((e) => add({ who: "note", text: `⚠ microphone: ${micError(e)}` }))}>Use microphone</Button>)
+            : <Button icon={Mic} onClick={() => startMic(live.current).catch((e) => add({ who: "note", text: `⚠ microphone: ${micError(e)}` }))}>Use microphone</Button>)
             : <Button icon={MicOff} disabled title="Browsers only allow the microphone on HTTPS or localhost">Microphone needs HTTPS</Button>}
           {mic && <Badge tone="ok">Listening: just talk</Badge>}
         </div>

@@ -561,6 +561,7 @@ async def analytics(days: int = 30) -> dict:
 
 @router.get("/audit")
 async def audit_log(limit: int = 200, action: str = "", risk: str = "") -> dict:
+    limit = max(1, min(int(limit), 5000))
     with Store(load_config().db_path) as store:
         rows = store.audit_rows(limit=limit, action=action, risk=risk)
     return {"entries": rows}

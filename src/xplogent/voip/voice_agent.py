@@ -296,6 +296,7 @@ class DeepgramAgentSession(RealtimeSession):
         }
         if self.greeting:
             agent["greeting"] = self.greeting
+        self._notes_sent = len(getattr(self.brain, "notes", []) or [])    # already in the prompt
         return {"type": "Settings",
                 "audio": {"input": {"encoding": "mulaw", "sample_rate": 8000},
                           "output": {"encoding": "mulaw", "sample_rate": 8000, "container": "none"}},
@@ -312,6 +313,7 @@ class DeepgramAgentSession(RealtimeSession):
             await asyncio.sleep(KEEPALIVE_S)
             with contextlib.suppress(Exception):
                 await self._send({"type": "KeepAlive"})
+            await self._send_new_notes()            # a note given between turns goes now
 
     # -- caller audio and text ----------------------------------------------------------------
     async def on_audio(self, mulaw: bytes) -> None:
@@ -385,6 +387,7 @@ class DeepgramAgentSession(RealtimeSession):
                 self._user_said_at = time.time()
                 self._first_audio_pending = True
                 self._record("caller", text)
+                await self._send_new_notes()
             else:
                 if not self._greeting_text_seen and _same_words(text, self.greeting):
                     self._greeting_text_seen = True       # the greeting: recorded at the start
@@ -408,9 +411,11 @@ class DeepgramAgentSession(RealtimeSession):
                     await self._function(fn)
         elif kind == "AgentAudioDone":
             self._last_activity = time.time()
-            await self._drain()
-            self._greeting_live = False
-            await self._after_turn()
+
+            async def done() -> None:
+                self._greeting_live = False
+                await self._after_turn()
+            self._after_audio(done)              # drains in the background: barge-in still works
         elif kind == "Error":
             err = str(ev.get("description") or ev.get("code") or ev)
             self.event("voice_agent_error", err[:200])
@@ -418,13 +423,6 @@ class DeepgramAgentSession(RealtimeSession):
                                       "tts": f"voice_agent:{self.rt_voice}", "fallbacks": [], "error": err[:300]})
         elif kind == "Warning":
             self.event("voice_agent_warning", str(ev.get("description") or ev)[:200])
-
-    async def _drain(self, timeout: float = 30.0) -> None:
-        """Wait until what the agent said has been played (before a hang-up or transfer)."""
-        end = time.time() + timeout
-        while (self._model_speaking or not self._play.empty()) and time.time() < end \
-                and not self.finished.is_set():
-            await asyncio.sleep(0.05)
 
     async def _function(self, fn: dict[str, Any]) -> None:
         name = str(fn.get("name", ""))
@@ -448,6 +446,20 @@ class DeepgramAgentSession(RealtimeSession):
         self.event("tool", f"{name}: {result[:80]}")
         await self._send({"type": "FunctionCallResponse", "id": fn.get("id", ""), "name": name,
                           "content": result[:4000]})
+
+    async def _send_new_notes(self) -> None:
+        """Supervisor notes and the wrap-up note given since the prompt was sent. Deepgram's
+        ``UpdatePrompt`` adds to the prompt (it does not replace it), so only the new notes go."""
+        notes = list(getattr(self.brain, "notes", []) or [])
+        sent = getattr(self, "_notes_sent", 0)
+        if len(notes) <= sent or self._ws is None:
+            return
+        self._notes_sent = len(notes)
+        text = "\n".join(f"- {n}" for n in notes[sent:])
+        with contextlib.suppress(Exception):
+            await self._send({"type": "UpdatePrompt",
+                              "prompt": f"\n\nSUPERVISOR INSTRUCTIONS (follow these from now on):\n{text}"})
+        self.event("prompt_updated", text[:120])
 
     async def _barge_in(self) -> None:
         if self._ws is None:

@@ -272,13 +272,19 @@ class SipTrunk(asyncio.DatagramProtocol):
     async def stop(self) -> None:
         # Hang up every call at once and unregister, but never block shutdown for long
         # on a server that stopped answering.
-        hangups = [asyncio.create_task(self.hangup(c)) for c in list(self.calls.values())]
+        live = list(self.calls.values())
+        supervisors = [c.supervisor for c in live if c.supervisor is not None and not c.supervisor.done()]
+        hangups = [asyncio.create_task(self.hangup(c)) for c in live]
         if hangups:
             await asyncio.wait(hangups, timeout=3)
             for t in hangups:
                 t.cancel()
             for c in list(self.calls.values()):
                 await self._end(c)
+        if supervisors:
+            # Let each call be written up (record finalised, CRM summary, DB closed) before the
+            # line's tasks are cancelled: saving SIP settings mid-call used to lose the record.
+            await asyncio.wait(supervisors, timeout=10)
         if self.registered:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._register(expires=0), timeout=2)
@@ -868,8 +874,10 @@ class SipTrunk(asyncio.DatagramProtocol):
         call.rtp.pt = codec
         call.rtp.dtmf_pt = answer.get("dtmf_pt")
         if answer.get("ip") and answer.get("port"):
-            call.rtp.remote = (answer["ip"], int(answer["port"]))
-            call.rtp.allowed_hosts.add(answer["ip"])
+            # Learn the media source again: early media (ringback from another box, or the
+            # PBX's address before NAT) must not stay latched as the caller's source.
+            call.rtp.renegotiate(answer["ip"], int(answer["port"]))
+        call.rtp.flush_inbox()                    # ringback heard while it rang: not speech
         settle({"ok": True, "via": self.via_name, "call": {"sip_call_id": call.call_id},
                 "state": "answered"})
         info = {"direction": "outbound", "from": self.s.caller_id or self.s.username, "to": call.number,
@@ -985,17 +993,22 @@ class SipTrunk(asyncio.DatagramProtocol):
         session.debug_sources.append(lambda: {
             "line": self.line, "sip": trace.export() if trace is not None else {},
             "rtp": call.rtp.stats() if call.rtp is not None else {}})
-        call.rtp.on_audio = session.on_audio
-        call.rtp.on_dtmf = session.on_dtmf
-        call.rtp.start()
-        if self.service is not None:
-            self.service.register(LiveCall(
-                call_id=row_id, session=session, brain=brain, number=call.number,
-                direction="outbound" if call.outbound else "inbound", transport="sip",
-                test=bool(info.get("test")), contact_name=str((brain.contact or {}).get("name") or ""),
-                transfer_to=transfer_to, ref=call.call_id, line=self.line,
-                via_queue=bool(info.get("via_queue"))))
-        await session.start()
+        if call.state == "ended":
+            # A BYE arrived while the session was being set up: never a ghost "live" call
+            # with an RTP loop that runs for ever. supervise() below still writes it up.
+            session.finished.set()
+        else:
+            call.rtp.on_audio = session.on_audio
+            call.rtp.on_dtmf = session.on_dtmf
+            call.rtp.start()
+            if self.service is not None:
+                self.service.register(LiveCall(
+                    call_id=row_id, session=session, brain=brain, number=call.number,
+                    direction="outbound" if call.outbound else "inbound", transport="sip",
+                    test=bool(info.get("test")), contact_name=str((brain.contact or {}).get("name") or ""),
+                    transfer_to=transfer_to, ref=call.call_id, line=self.line,
+                    via_queue=bool(info.get("via_queue"))))
+            await session.start()
 
         async def supervise() -> None:
             try:

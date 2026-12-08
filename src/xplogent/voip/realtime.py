@@ -222,12 +222,33 @@ class RealtimeSession(CallSession):
             await self._tool(ev)
         elif kind == "response.done":
             self._last_activity = time.time()
-            await self._after_turn()
+            self._after_audio(self._after_turn)
         elif kind == "error":
             err = (ev.get("error") or {}).get("message", "") if isinstance(ev.get("error"), dict) else str(ev)
             self.event("realtime_error", err)
             self.turn_timings.append({"stt": "realtime", "llm": f"realtime:{self.rt_model}",
                                       "tts": f"realtime:{self.rt_voice}", "fallbacks": [], "error": err[:300]})
+
+    def _after_audio(self, then) -> None:
+        """Run ``then`` once what the model said has been played, in the background: a hang-up
+        must not cut off the goodbye, and the event reader must keep going meanwhile (a caller
+        talking over the last reply is still heard and can interrupt it)."""
+        async def run() -> None:
+            st = self.brain.state
+            if st.end or st.transfer or getattr(self, "_drain_always", False):
+                await self._drain()
+            if not self.finished.is_set():
+                await then()
+        task = asyncio.create_task(run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _drain(self, timeout: float = 30.0) -> None:
+        """Wait until what the model said has been played (before a hang-up or transfer)."""
+        end = time.time() + timeout
+        while (self._model_speaking or not self._play.empty()) and time.time() < end \
+                and not self.finished.is_set():
+            await asyncio.sleep(0.05)
 
     async def _tool(self, ev: dict[str, Any]) -> None:
         name = str(ev.get("name", ""))

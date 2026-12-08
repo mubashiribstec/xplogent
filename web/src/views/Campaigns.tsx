@@ -412,7 +412,7 @@ function TestCampaign({ campaigns, initial, toast }: { campaigns: Campaign[]; in
         {c?.opening_preview && <p className="small mt-2"><span className="dim">Opening line:</span> <i>"{c.opening_preview}"</i></p>}
         {c?.source === "upload" && !c.script && <p className="warn small">This campaign has no script yet: add one (or the example) on its card.</p>}
       </Card>
-      {c && <TestCall key={`${c.id}:${person}`} campaign={{ id: c.id, person: person.trim() || "Sarah Khan" }} />}
+      {c && <TestCall key={c.id} campaign={{ id: c.id, person: person.trim() || "Sarah Khan" }} />}
       {c && (
         <Card title="Call my phone with this campaign"
           description={`Rings one of your saved test numbers (Calls → Setup → Test numbers) on the campaign's line (${c.line}), as a test. Answer as ${person.trim() || "the person"}.`}>

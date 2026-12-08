@@ -240,6 +240,7 @@ class CallSession:
         self._last_activity = time.time()
         self.transfer_pending = False
         self._transfer_timer: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
         self._idle_prompts = 0
         self._speech_end_at = 0.0
         self._watchdog: asyncio.Task | None = None
@@ -259,6 +260,9 @@ class CallSession:
         # When the sentence now playing is a question (0 = it isn't), and a short answer
         # ("yes") heard over it, to be answered when the reply ends instead of being lost.
         self._question_since = 0.0
+        self._unanswered = ""           # words of a turn cancelled before it was answered
+        # (start, end) of each question spoken in the current reply; end 0 = still speaking.
+        self._question_spans: list[list[float]] = []
         self._held_answer: tuple[str, dict[str, Any]] | None = None
 
     # -- lifecycle ---------------------------------------------------------------
@@ -578,6 +582,24 @@ class CallSession:
             self._cancel_reasons.setdefault(id(self._turn_task), "superseded")
             self._turn_task.cancel()
 
+    def _mark_sentence(self, sentence: str) -> None:
+        """A sentence of the reply starts playing: close the previous question's window and
+        open one if this sentence asks something."""
+        now = time.time()
+        for span in self._question_spans:
+            if not span[1]:
+                span[1] = now
+        asks = sentence.rstrip().endswith("?")
+        self._question_since = now if asks else 0.0
+        if asks:
+            self._question_spans.append([now, 0.0])
+
+    def _over_question(self, at: float, grace_s: float = 1.5) -> bool:
+        """The caller started speaking while (or just after) we asked a question in this
+        reply: a "yes" then is the answer, even if a later sentence has started since."""
+        return bool(at) and any(start <= at and (not end or at <= end + grace_s)
+                                for start, end in self._question_spans)
+
     async def _decide_barge_in(self, pcm8k: bytes, stream: Any = None) -> None:
         """The caller spoke while the agent was replying. Transcribe the finished
         utterance, then: filler -> let the reply finish, no new turn; real
@@ -597,8 +619,7 @@ class CallSession:
             await self._machine(self.amd.reason)
             return
         if is_filler_utterance(text, speech_s):
-            if (self._question_since and self._barge_in_started_at >= self._question_since
-                    and set(_filler_words(text)) & _ANSWER_WORDS):
+            if self._over_question(self._barge_in_started_at) and set(_filler_words(text)) & _ANSWER_WORDS:
                 # "Yes" over "...are you free on Monday?": the answer, given early.
                 _log.info("answer held (%.2fs %r): answered when the question ends", speech_s, text)
                 self.event("answer_held", f"{speech_s:.2f}s {text}"[:200])
@@ -696,8 +717,15 @@ class CallSession:
         if self.amd is not None and not self.amd.done and self.amd.text(text or "", time.time()):
             await self._machine(self.amd.reason)
             return
+        text = (text or "").strip()
+        if self._unanswered and self._unanswered not in text:
+            # An earlier utterance was superseded before it was answered (e.g. said over the
+            # disclosure, then the caller cut into the rest of the greeting): keep its words.
+            text = f"{self._unanswered} {text}".strip()
+        self._unanswered = text
         await self._after_greeting()
-        await self._reply((text or "").strip())
+        self._unanswered = ""
+        await self._reply(text)
 
     async def on_text(self, text: str) -> None:
         """A caller turn that is already text (browser test calls)."""
@@ -719,7 +747,7 @@ class CallSession:
             if len(text) < 2 and record_as is None:
                 return
             self._last_activity = time.time()
-            self._held_answer, self._question_since = None, 0.0
+            self._held_answer, self._question_since, self._question_spans = None, 0.0, []
             self._record("caller", record_as or text)
             if self.amd is not None:
                 self.amd.conversation()          # a person is talking with the agent
@@ -749,13 +777,13 @@ class CallSession:
                         self.latencies_ms.append(first_ms)
                         stage["llm_first_sentence_ms"] = (sentence_at - reply_start) * 1000
                         self._say_first_frame_at = 0.0
-                        self._question_since = time.time() if sentence.rstrip().endswith("?") else 0.0
+                        self._mark_sentence(sentence)
                         await self._say(sentence)
                         if self._say_first_frame_at:
                             stage["tts_first_audio_ms"] = (self._say_first_frame_at - sentence_at) * 1000
                             stage["total_ms"] = (self._say_first_frame_at - speech_end_at) * 1000
                         continue
-                    self._question_since = time.time() if sentence.rstrip().endswith("?") else 0.0
+                    self._mark_sentence(sentence)
                     await self._say(sentence)
             except asyncio.CancelledError:
                 if hasattr(self.brain, "turn_cancelled"):
@@ -954,14 +982,34 @@ class CallSession:
         self.transfer_pending = True
         st.transfer, st.outcome = True, st.outcome or "transferred"
         st.transfer_reason = st.transfer_reason or reason
+        # The hand-off runs on its own: if the caller speaks while it is under way, the turn
+        # is cancelled but the transfer is not, and the watchdog still settles it (a cancelled
+        # transfer used to leave the agent paused and silent until the call's time limit).
+        job = asyncio.ensure_future(attempt())
         try:
-            await attempt()
+            await asyncio.shield(job)
+        except asyncio.CancelledError:
+            job.add_done_callback(self._transfer_attempt_done)
+            self._arm_transfer_watchdog()
+            raise
         except Exception as exc:
             _log.warning("transfer failed: %s", exc)
             await self.transfer_failed(str(exc))
             raise
-        if self.transfer_pending:
+        self._arm_transfer_watchdog()
+
+    def _arm_transfer_watchdog(self) -> None:
+        if self.transfer_pending and (self._transfer_timer is None or self._transfer_timer.done()):
             self._transfer_timer = asyncio.create_task(self._transfer_watchdog())
+
+    def _transfer_attempt_done(self, job: asyncio.Future) -> None:
+        """A transfer finished after its turn was cut off: a failure resumes the agent."""
+        if job.cancelled() or job.exception() is None:
+            return
+        _log.warning("transfer failed: %s", job.exception())
+        task = asyncio.ensure_future(self.transfer_failed(str(job.exception())))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _transfer_watchdog(self) -> None:
         await asyncio.sleep(self.transfer_timeout_s)
@@ -1072,7 +1120,10 @@ class CallSession:
             # A cancelled _say must not clear the flag of a newer one (missed barge-in).
             if self._speak_gen == gen:
                 self._speaking = False
-            self._last_activity = time.time()
+            if self._idle_prompts == 0:
+                # Our own "are you still there?" is not activity: the silence clock keeps
+                # running, so the call ends at idle_hangup_s, not ~twice that.
+                self._last_activity = time.time()
 
     async def _prompt(self, text: str, *, interrupt: bool = False,
                       wait: bool = False) -> asyncio.Task | None:
@@ -1131,13 +1182,18 @@ class CallSession:
             await self._hangup("cost cap reached")
             return True
         since = getattr(self.brain.state, "closing_since", 0.0)
-        if since and now - since > self.quick_close_s and not self._speaking \
+        # Quick close: the call's purpose ended and nobody has said anything since. Never while
+        # the caller is talking, mid-transfer, or within quick_close_s of the last words
+        # (a caller who re-engages gets answered, not hung up on).
+        if since and now - max(since, self._last_activity) > self.quick_close_s and not self._speaking \
+                and not self.vad.in_speech and not self.transfer_pending \
+                and not getattr(self.brain, "paused", False) \
                 and not (self._turn_task is not None and not self._turn_task.done()):
             self.event("quick_close", f"{int(now - since)} s after the call's purpose ended")
             await self._prompt("Thanks for your time. Goodbye.", wait=True)
             await self._hangup("quick close")
             return True
-        if self._speaking or self.vad.in_speech or getattr(self.brain, "paused", False):
+        if self._speaking or self.vad.in_speech or getattr(self.brain, "paused", False) or self.transfer_pending:
             return False
         if self._turn_task is not None and not self._turn_task.done():
             return False  # the agent is still working on a reply: not silence

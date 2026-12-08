@@ -153,11 +153,15 @@ export async function getFullConfig(): Promise<Record<string, any>> {
 }
 
 export async function patchConfig(updates: Record<string, any>) {
-  await fetch("/config", {
+  const r = await fetch("/config", {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ updates }),
   });
+  if (!r.ok) {           // e.g. a cap that isn't a number: never shown as "saved"
+    const out = await r.json().catch(() => ({}));
+    throw new Error(out.error || (typeof out.detail === "string" ? out.detail : "") || `not saved (HTTP ${r.status})`);
+  }
 }
 
 export async function putSecrets(keys: Record<string, string>) {
@@ -391,7 +395,12 @@ export interface StatusInfo {
 async function postJSON<T>(url: string, body: unknown = {}): Promise<T> {
   const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
                                body: JSON.stringify(body) });
-  return r.json();
+  const out = await r.json().catch(() => ({}));
+  if (r.ok) return out;
+  // An HTTP error is never a success: "Stop all" used to report done on a 403. Callers read
+  // ``ok`` / ``error``; FastAPI's own errors only carry ``detail``.
+  const detail = typeof out?.detail === "string" ? out.detail : "";
+  return { ...out, ok: false, error: out?.error || detail || `the server said ${r.status}` } as T;
 }
 
 // ── Ollama server (remote, optional bearer token) ─────────────────────────────

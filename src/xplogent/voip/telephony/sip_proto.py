@@ -286,7 +286,7 @@ def parse_sdp(body: bytes) -> dict[str, Any]:
         line = raw.strip()
         if line.startswith("m="):
             parts = line[2:].split()
-            in_audio = parts[0] == "audio"
+            in_audio = bool(parts) and parts[0] == "audio"      # a bare "m=" is not an IndexError
             if in_audio and not port:
                 if len(parts) < 2 or not parts[1].isdigit():
                     raise ValueError(f"bad m= line: {line}")

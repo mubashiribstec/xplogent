@@ -56,11 +56,15 @@ export function Calls() {
   }, [reload, sub]);
 
   const save = useCallback(async (updates: Record<string, any>) => {
-    setCfg((c) => ({ ...c, ...updates }));
-    await patchConfig({ voip: updates });
-    toast("saved", "success");
-    reload(); loadReady();
-  }, [toast, reload, loadReady]);
+    setCfg((c) => deepMerge(c, updates));      // the server deep-merges too: nested settings keep their other keys
+    try {
+      await patchConfig({ voip: updates });
+      toast("saved", "success");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), "error");
+    }
+    loadCfg(); reload(); loadReady();           // show what was actually stored
+  }, [toast, reload, loadReady, loadCfg]);
 
   const live = status?.active.length ?? 0;
   const failing = ready ? ready.items.filter((i) => !i.ok && i.required).length : 0;
@@ -95,4 +99,14 @@ export function Calls() {
       </div>
     </div>
   );
+}
+
+function deepMerge(base: Record<string, any>, updates: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = { ...base };
+  for (const [k, v] of Object.entries(updates)) {
+    const old = out[k];
+    out[k] = v && typeof v === "object" && !Array.isArray(v) && old && typeof old === "object" && !Array.isArray(old)
+      ? deepMerge(old, v) : v;
+  }
+  return out;
 }
