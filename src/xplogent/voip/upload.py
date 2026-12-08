@@ -19,6 +19,8 @@ MAX_BYTES = 5 * 1024 * 1024          # the file
 MAX_UNZIPPED = 50 * 1024 * 1024      # an .xlsx is a zip: what it may expand to
 MAX_ROWS = 10_000                    # data rows (the header row not counted)
 MAX_INVALID_SHOWN = 50
+MAX_COLS = 50                        # columns read per row (name, phone and a few extras)
+MAX_SCANNED_ROWS = MAX_ROWS * 5      # rows read, blank ones included
 MAX_EXTRA = 10                       # extra columns kept per row
 EMERGENCY = {"999", "112", "911", "000"}
 _NAME_HEADERS = ("name", "full name", "full_name", "candidate", "candidate name", "contact", "contact name")
@@ -84,8 +86,17 @@ def _rows_xlsx(data: bytes) -> list[list[Any]]:
         raise UploadError(f"this Excel file could not be read ({type(exc).__name__})") from None
     try:
         ws = wb.worksheets[0]
+        # The file's declared size is not trusted: a tiny sheet can claim 16,384 columns by
+        # a million rows ("dimension bomb"), which openpyxl would pad every row out to.
+        ws.reset_dimensions()
         rows: list[list[Any]] = []
-        for row in ws.iter_rows(values_only=True):
+        seen = 0
+        for row in ws.iter_rows(values_only=True, max_col=MAX_COLS):
+            seen += 1
+            if seen > MAX_SCANNED_ROWS:
+                raise UploadError(f"too many rows: at most {MAX_ROWS:,} contacts per upload")
+            if not any(c is not None and str(c).strip() for c in row):
+                continue                                          # blank lines don't count
             rows.append(list(row))
             if len(rows) > MAX_ROWS + 1:
                 raise UploadError(f"too many rows: at most {MAX_ROWS:,} contacts per upload")
@@ -183,11 +194,25 @@ def parse_contacts(filename: str, data: bytes) -> dict[str, Any]:
             "duplicates_in_file": dup}
 
 
-def queue_contacts(store: Any, campaign_id: int, parsed: dict[str, Any]) -> dict[str, Any]:
-    """Add parsed contacts to an upload campaign: numbers already in it are skipped."""
+def is_extension(phone: str) -> bool:
+    """A short PBX extension (2–6 of 0-9 * #), not a public number."""
+    return bool(re.fullmatch(r"[0-9*#]{2,6}", phone or ""))
+
+
+def queue_contacts(store: Any, campaign_id: int, parsed: dict[str, Any], line: str = "extension") -> dict[str, Any]:
+    """Add parsed contacts to an upload campaign: numbers already in it are skipped. A short
+    extension number is only kept for a campaign on the PBX extension line: through a trunk
+    it would dial a public short code (118118, 1471…)."""
     existing = store.campaign_phones(campaign_id)
     items, dup = [], int(parsed.get("duplicates_in_file") or 0)
+    invalid, invalid_total = list(parsed["invalid"]), int(parsed["invalid_total"])
     for r in parsed["rows"]:
+        if line != "extension" and is_extension(r["phone"]):
+            invalid_total += 1
+            if len(invalid) < MAX_INVALID_SHOWN:
+                invalid.append({"row": r["row"], "reason": f"a short extension number ({r['phone']}): "
+                                "only for a campaign on the PBX extension line"})
+            continue
         if r["phone"] in existing:
             dup += 1
             continue
@@ -198,5 +223,5 @@ def queue_contacts(store: Any, campaign_id: int, parsed: dict[str, Any]) -> dict
                                 "candidate": {"name": r["name"], "first_name": first},
                                 "extra": r["extra"]}})
     added = store.add_campaign_items(campaign_id, items)
-    return {"ok": True, "added": added, "duplicates_skipped": dup, "invalid": parsed["invalid"],
-            "invalid_total": parsed["invalid_total"]}
+    return {"ok": True, "added": added, "duplicates_skipped": dup, "invalid": invalid,
+            "invalid_total": invalid_total}

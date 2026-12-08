@@ -44,8 +44,36 @@ async def config_full() -> dict:
     }
 
 
+# Money and limits that must be plain non-negative numbers: a blank field or "abc" saved as
+# a cap would read as 0, which means "no cap".
+NUMERIC_SETTINGS = {
+    "voip": ("per_call_cost_cap", "daily_cost_cap", "cost_per_minute"),
+    "budget": ("daily_usd", "session_usd"),
+}
+
+
+def bad_numbers(updates: dict) -> str:
+    """The first setting in ``updates`` that should be a non-negative number but isn't."""
+    import math
+
+    for section, keys in NUMERIC_SETTINGS.items():
+        part = updates.get(section)
+        if not isinstance(part, dict):
+            continue
+        for key in keys:
+            if key not in part:
+                continue
+            v = part[key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                return f"{section}.{key} must be a number of 0 or more (0 = no cap)"
+    return ""
+
+
 @router.patch("/config")
-async def patch_config(body: ConfigPatch) -> dict:
+async def patch_config(body: ConfigPatch):
+    problem = bad_numbers(body.updates)
+    if problem:
+        return JSONResponse({"ok": False, "error": problem}, status_code=400)
     merged = save_user_config(body.updates)
     deps.audit_event("config_change", target=",".join(body.updates.keys())[:200])
     return {"ok": True, "config": merged}

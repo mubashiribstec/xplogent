@@ -377,6 +377,29 @@ async def preload_knowledge(brain: CallBrain, *, timeout: float = 1.5) -> list[s
     return brain.preloaded
 
 
+# Tools that only record facts: run as soon as the model asks, even on a reply the caller cut
+# off. The others act on the call (hang up, transfer, press keys, steer) and wait until everything
+# said before them has been heard.
+RECORD_TOOLS = frozenset({"log_outcome", "book_callback", "record_field", "lookup_customer"})
+_END = object()
+
+
+class _Turn:
+    def __init__(self) -> None:
+        self.cut = False
+        self.waiting: asyncio.Future | None = None
+
+
+class _RoundEnd:
+    def __init__(self, message: Message, results: dict[str, str], go: asyncio.Future | None) -> None:
+        self.message, self.results, self.go = message, results, go
+
+
+class _Failure:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+
 class CallBrain:
     def __init__(self, provider: Provider, *, persona: str = "", playbook: str = "", training: str = "",
                  contact: dict[str, Any] | None = None, retrieve: Retriever | None = None,
@@ -426,6 +449,8 @@ class CallBrain:
         self.outreach = False           # a short call from an uploaded list (standalone campaign)
         self.sentences_said = 1         # ours so far, the opening line counted
         self.max_sentences = 0          # outreach: 0 = no cap (follow the script, short replies)
+        self._turn: _Turn | None = None
+        self._producers: set[asyncio.Task] = set()
         self.paused = False             # a person is handling the call: the AI stays quiet
 
     def instruct(self, note: str) -> None:
@@ -628,8 +653,14 @@ class CallBrain:
             exit_path = str(args.get("exit", "")).strip().lower()
             if exit_path in EXIT_PATHS:
                 st.exit_path = exit_path
-                if exit_path == "wrong_party" and not st.outcome:
-                    st.outcome = "wrong_person"
+                # The exit says what happened: record it, so the call isn't "abandoned" and a
+                # "don't call me" lands on the do-not-call list.
+                implied = {"wrong_party": "wrong_person", "not_interested": "not_interested",
+                           "do_not_call": "do_not_call", "refused": "not_interested"}.get(exit_path)
+                if implied and not st.outcome:
+                    st.outcome = implied
+                if exit_path == "do_not_call":
+                    st.outcome, st.do_not_call = "do_not_call", True
                 st.end = True
                 return f"call will end after your goodbye (exit: {exit_path})"
             if self.fields is not None:
@@ -675,54 +706,117 @@ class CallBrain:
         self.cut_off = ""                     # noted once, for the turn right after the interruption
         blocked_turn = [False]
         self._redirected_this_turn = False
+        # The model's reply is read by a background task, so its tool calls are known (and the
+        # ones that only record facts are run) even if the caller cuts the reply off: a
+        # "don't call me again" said over our goodbye still lands on the do-not-call list.
+        turn = _Turn()
+        self._turn = turn
+        queue: asyncio.Queue = asyncio.Queue()
+        producer = asyncio.create_task(self._produce(system, blocked_turn, queue, turn))
+        self._producers.add(producer)
+        producer.add_done_callback(self._producers.discard)
         try:
-            async for sentence in self._respond_rounds(system, blocked_turn):
+            while True:
+                item = await queue.get()
+                if item is _END:
+                    break
+                if isinstance(item, _Failure):
+                    raise item.error
+                if isinstance(item, _RoundEnd):
+                    self._finish_round(item)      # everything before it has been said
+                    continue
                 self.sentences_said += 1
-                yield sentence
+                yield item
         finally:
             if not self._redirected_this_turn:
                 self.state.redirects = 0          # only consecutive redirects count
 
-    async def _respond_rounds(self, system: Message, blocked_turn: list[bool]) -> AsyncIterator[str]:
+    def turn_cancelled(self) -> None:
+        """The engine cut this turn off (barge-in, a newer turn, the call ending): tools that act
+        (end_call, transfer, keys) are dropped; ones that record facts still run."""
+        turn = self._turn
+        if turn is not None:
+            turn.cut = True
+            if turn.waiting is not None and not turn.waiting.done():
+                turn.waiting.set_result(False)
 
-        for _round in range(3):  # tool round-trips within one turn
-            buffer = ""
-            final_msg: Message | None = None
-            said: list[str] = []
-            blocked_before = len(self.guard_blocked)
-            async for ev in self.provider.stream([system, *self.history], self.tools,
-                                                 temperature=self.temperature, effort="off"):
-                if ev.kind == StreamKind.TOKEN and ev.text:
-                    buffer += ev.text
-                    sentences, buffer = split_sentences(buffer)
-                    for s in sentences:
-                        if (s := self._check(s, blocked_turn)) is not None:
-                            said.append(s)
-                            yield s
-                elif ev.kind == StreamKind.DONE:
-                    final_msg = ev.message
-                    usage = getattr(final_msg, "usage", None) or {}
-                    self.tokens["input"] += int(usage.get("input_tokens") or 0)
-                    self.tokens["output"] += int(usage.get("output_tokens") or 0)
-            tail, _ = split_sentences(buffer, final=True)
-            for s in tail:
-                if (s := self._check(s, blocked_turn)) is not None:
-                    said.append(s)
-                    yield s
-            if final_msg is not None and len(self.guard_blocked) > blocked_before:
-                # Remember what was actually said, not the invented figure.
-                final_msg = replace(final_msg, content=" ".join(said))
+    async def settle(self, timeout: float = 5.0) -> None:
+        """Let a cut-off reply finish being read (and its facts recorded) before the call is
+        written up."""
+        pending = [t for t in self._producers if not t.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
 
-            if final_msg is None or not final_msg.tool_calls:
-                spoken = (final_msg.content if final_msg else "") or ""
-                if spoken:
-                    self.history.append(Message(role=Role.ASSISTANT, content=spoken))
-                return
-            self.history.append(final_msg)
-            for call in final_msg.tool_calls:
-                result = self._run_tool(call.name, call.arguments or {})
-                self.state.events.append(f"{call.name}: {result}")
-                if self.sources is not None:
-                    self.sources.add(result)
+    def _run_logged(self, name: str, args: dict[str, Any]) -> str:
+        result = self._run_tool(name, args)
+        self.state.events.append(f"{name}: {result}")
+        if self.sources is not None:
+            self.sources.add(result)
+        return result
+
+    def _finish_round(self, end: _RoundEnd) -> None:
+        """A round's words have all been said: run its acting tools, then remember the round
+        (assistant message and every tool result, in order)."""
+        msg = end.message
+        if not msg.tool_calls:
+            if msg.content:
+                self.history.append(Message(role=Role.ASSISTANT, content=msg.content))
+        else:
+            self.history.append(msg)
+            for call in msg.tool_calls:
+                result = end.results.get(call.id)
+                if result is None:
+                    result = self._run_logged(call.name, call.arguments or {})
                 self.history.append(Message(role=Role.TOOL, content=result,
                                             tool_call_id=call.id, name=call.name))
+        if end.go is not None and not end.go.done():
+            end.go.set_result(True)
+
+    async def _produce(self, system: Message, blocked_turn: list[bool], queue: asyncio.Queue,
+                       turn: _Turn) -> None:
+        try:
+            for _round in range(3):  # tool round-trips within one turn
+                buffer = ""
+                final_msg: Message | None = None
+                said: list[str] = []
+                blocked_before = len(self.guard_blocked)
+                async for ev in self.provider.stream([system, *self.history], self.tools,
+                                                     temperature=self.temperature, effort="off"):
+                    if ev.kind == StreamKind.TOKEN and ev.text:
+                        buffer += ev.text
+                        sentences, buffer = split_sentences(buffer)
+                        for sentence in sentences:
+                            if (sentence := self._check(sentence, blocked_turn)) is not None:
+                                said.append(sentence)
+                                queue.put_nowait(sentence)
+                    elif ev.kind == StreamKind.DONE:
+                        final_msg = ev.message
+                        usage = getattr(final_msg, "usage", None) or {}
+                        self.tokens["input"] += int(usage.get("input_tokens") or 0)
+                        self.tokens["output"] += int(usage.get("output_tokens") or 0)
+                tail, _ = split_sentences(buffer, final=True)
+                for sentence in tail:
+                    if (sentence := self._check(sentence, blocked_turn)) is not None:
+                        said.append(sentence)
+                        queue.put_nowait(sentence)
+                if final_msg is not None and len(self.guard_blocked) > blocked_before:
+                    # Remember what was actually said, not the invented figure.
+                    final_msg = replace(final_msg, content=" ".join(said))
+                if final_msg is None or not final_msg.tool_calls:
+                    if final_msg is not None and not turn.cut:
+                        queue.put_nowait(_RoundEnd(final_msg, {}, None))
+                    return
+                # Facts first, at once: they must survive the caller cutting in.
+                results = {call.id: self._run_logged(call.name, call.arguments or {})
+                           for call in final_msg.tool_calls if call.name in RECORD_TOOLS}
+                if turn.cut:
+                    return
+                go: asyncio.Future = asyncio.get_running_loop().create_future()
+                turn.waiting = go
+                queue.put_nowait(_RoundEnd(final_msg, results, go))
+                if not await go:                  # cut before the words before it were said
+                    return
+        except Exception as exc:  # noqa: BLE001 - handed to the speaking side, which raises it
+            queue.put_nowait(_Failure(exc))
+        finally:
+            queue.put_nowait(_END)

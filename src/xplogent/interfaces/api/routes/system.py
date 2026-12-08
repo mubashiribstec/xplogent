@@ -8,6 +8,7 @@ import os
 import re
 
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 
 from xplogent.core import guide, repo_info
 from xplogent.core.config import load_config, save_env, save_user_config, secret_status
@@ -579,7 +580,16 @@ async def get_budget() -> dict:
 
 
 @router.post("/budget")
-async def set_budget(body: dict) -> dict:
+async def set_budget(body: dict):
+    from xplogent.interfaces.api.routes.settings import bad_numbers
+
+    allowed = {"daily_usd", "session_usd", "on_exceed", "downgrade_model"}
+    body = {k: v for k, v in (body or {}).items() if k in allowed}
+    problem = bad_numbers({"budget": body})
+    if not problem and "on_exceed" in body and body["on_exceed"] not in ("warn", "downgrade", "pause"):
+        problem = "budget.on_exceed must be warn, downgrade or pause"
+    if problem:
+        return JSONResponse({"ok": False, "error": problem}, status_code=400)
     merged = save_user_config({"budget": body})
     deps.audit_event("budget_change", target=",".join(str(k) for k in body.keys()))
     return {"ok": True, "budget": merged.get("budget", {})}

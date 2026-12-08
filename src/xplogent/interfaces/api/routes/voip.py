@@ -130,9 +130,12 @@ def _campaign_fields(body: dict, current: dict | None = None) -> tuple[dict, str
     def num(key, lo, hi, cast=float):
         if key in body:
             try:
-                out[key] = cast(min(hi, max(lo, float(body[key]))))
+                value = float(body[key])
             except (TypeError, ValueError):
                 raise ValueError(f"{key} must be a number") from None
+            if value != value or value in (float("inf"), float("-inf")) or isinstance(body[key], bool):
+                raise ValueError(f"{key} must be a number")
+            out[key] = cast(min(hi, max(lo, value)))
 
     try:
         num("max_concurrent", 1, 20, int)
@@ -309,13 +312,18 @@ async def voip_campaign_upload(campaign_id: int, request: Request, file: UploadF
         return JSONResponse({"ok": False, "error": "this campaign takes its candidates from the CRM, not a file"},
                             status_code=400)
     data = await file.read(upload.MAX_BYTES + 1)
-    try:
-        parsed = upload.parse_contacts(file.filename or "", data)
+    try:                                   # off the event loop: live calls keep their audio
+        parsed = await asyncio.to_thread(upload.parse_contacts, file.filename or "", data)
     except upload.UploadError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    with Store(cfg.db_path) as store:
-        out = upload.queue_contacts(store, campaign_id, parsed)
-        out["campaign"] = _campaign_view(store, store.get_campaign(campaign_id), cfg)
+
+    def queue() -> dict:
+        with Store(cfg.db_path) as store:
+            res = upload.queue_contacts(store, campaign_id, parsed, line=str(c.get("line") or ""))
+            res["campaign"] = _campaign_view(store, store.get_campaign(campaign_id), cfg)
+            return res
+
+    out = await asyncio.to_thread(queue)
     deps.audit_event("voip_campaign_upload", target=f"{campaign_id}: +{out['added']} "
                      f"({out['duplicates_skipped']} duplicate, {out['invalid_total']} invalid)", risk="medium")
     return out
@@ -760,22 +768,27 @@ async def voip_cdr_csv(request: Request):
 
     from fastapi.responses import Response
 
-    with Store(load_config().db_path) as store:
-        rows = store.search_calls(**_cdr_filters(request), limit=CDR_CSV_MAX)["rows"]
+    filters = _cdr_filters(request)
 
     def iso(t) -> str:
         return datetime.fromtimestamp(float(t)).isoformat(sep=" ", timespec="seconds") if t else ""
 
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow([label for _, label in CDR_COLUMNS])
-    for r in rows:
-        r = {**r, "started": iso(r.get("started_at")), "ended": iso(r.get("ended_at")),
-             "answered": "yes" if r.get("answered") else "no", "recording": "yes" if r.get("recording") else "",
-             "test": "yes" if r.get("test") else ""}
-        w.writerow([_csv_cell(r.get(key)) for key, _ in CDR_COLUMNS])
+    def build() -> str:                    # up to 50,000 rows: off the event loop
+        with Store(load_config().db_path) as store:
+            rows = store.search_calls(**filters, limit=CDR_CSV_MAX)["rows"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow([label for _, label in CDR_COLUMNS])
+        for r in rows:
+            r = {**r, "started": iso(r.get("started_at")), "ended": iso(r.get("ended_at")),
+                 "answered": "yes" if r.get("answered") else "no",
+                 "recording": "yes" if r.get("recording") else "", "test": "yes" if r.get("test") else ""}
+            w.writerow([_csv_cell(r.get(key)) for key, _ in CDR_COLUMNS])
+        return buf.getvalue()
+
+    body = await asyncio.to_thread(build)
     name = f"xplogent-cdr-{datetime.now():%Y%m%d-%H%M}.csv"
-    return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+    return Response("\ufeff" + body, media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 

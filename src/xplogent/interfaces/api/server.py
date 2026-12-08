@@ -32,6 +32,8 @@ def create_app():
 
     @asynccontextmanager
     async def lifespan(app: "FastAPI"):
+        from xplogent.core.logging import install_redaction
+        install_redaction()                 # after uvicorn set its loggers up
         cfg = load_config()
         sip_task = None
         from xplogent.voip.config_check import check_voip

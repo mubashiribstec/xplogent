@@ -13,6 +13,15 @@ import { useConfirm } from "../ui/confirm";
 import { TestCall } from "./CallControls";
 import { visibleInterval } from "./calls/shared";
 
+/** A cost cap field left: a blank or invalid entry puts the saved value back (it would
+ *  otherwise save as 0, which means "no cap"). */
+function capBlur(el: HTMLInputElement, current: number, save: (v: number) => void) {
+  const raw = el.value.trim();
+  const v = Number(raw);
+  if (raw === "" || !Number.isFinite(v) || v < 0) { el.value = String(current ?? 0); return; }
+  if (v !== current) save(v);
+}
+
 type Toaster = (m: string, k?: any) => void;
 const STATE: Record<string, string> = {
   queued: "waiting", dialling: "ringing", in_call: "on a call", retry_wait: "try again later", done: "done",
@@ -326,10 +335,10 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
               onBlur={(e) => save({ retry_policy: { ...c.retry_policy, max_attempts: Number(e.target.value) } })} /></label>
           <label className="bud"><span className="lbl-sm">Daily cap ($)</span>
             <input type="number" min={0} step={1} defaultValue={c.daily_cost_cap} style={{ width: 70 }}
-              onBlur={(e) => Number(e.target.value) !== c.daily_cost_cap && save({ daily_cost_cap: Number(e.target.value) })} /></label>
+              onBlur={(e) => capBlur(e.target, c.daily_cost_cap, (v) => save({ daily_cost_cap: v }))} /></label>
           <label className="bud"><span className="lbl-sm">Cap per call ($)</span>
             <input type="number" min={0} step={0.05} defaultValue={c.per_call_cost_cap} style={{ width: 70 }}
-              onBlur={(e) => Number(e.target.value) !== c.per_call_cost_cap && save({ per_call_cost_cap: Number(e.target.value) })} /></label>
+              onBlur={(e) => capBlur(e.target, c.per_call_cost_cap, (v) => save({ per_call_cost_cap: v }))} /></label>
           <label className="bud"><span className="lbl-sm">Why we may call them</span>
             <select value={c.consent_basis} onChange={(e) => save({ consent_basis: e.target.value })} style={{ minWidth: 250 }}>
               <option value="applied">they applied for this kind of role</option>

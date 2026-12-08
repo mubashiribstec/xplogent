@@ -55,7 +55,10 @@ function BudgetCard() {
 
   const cap = Number(b.daily_usd || 0);
   const pct = cap > 0 ? Math.min(100, Math.round((spend / cap) * 100)) : 0;
-  const save = async () => { await setBudget(b); toast("budget saved", "success"); load(); };
+  const save = async () => {
+    try { await setBudget(b); toast("budget saved", "success"); } catch (e) { toast(String(e), "error"); }
+    load();
+  };
 
   return (
     <div className="card">
@@ -68,9 +71,9 @@ function BudgetCard() {
       )}
       <div className="row wrap" style={{ gap: 10 }}>
         <label className="bud"><span className="lbl-sm">Daily cap (USD)</span>
-          <input type="number" min={0} step={0.5} value={b.daily_usd ?? 0} onChange={(e) => setB({ ...b, daily_usd: Number(e.target.value) })} /></label>
+          <input type="number" min={0} step={0.5} value={b.daily_usd ?? 0} onChange={(e) => setB({ ...b, daily_usd: e.target.value === "" ? undefined : Number(e.target.value) })} /></label>
         <label className="bud"><span className="lbl-sm">Session cap (USD)</span>
-          <input type="number" min={0} step={0.5} value={b.session_usd ?? 0} onChange={(e) => setB({ ...b, session_usd: Number(e.target.value) })} /></label>
+          <input type="number" min={0} step={0.5} value={b.session_usd ?? 0} onChange={(e) => setB({ ...b, session_usd: e.target.value === "" ? undefined : Number(e.target.value) })} /></label>
         <label className="bud"><span className="lbl-sm">When exceeded</span>
           <select value={b.on_exceed ?? "warn"} onChange={(e) => setB({ ...b, on_exceed: e.target.value })}>
             <option value="warn">warn</option><option value="downgrade">downgrade</option><option value="pause">pause</option>

@@ -1170,15 +1170,16 @@ class Store:
 
     def add_campaign_items(self, campaign_id: int, items: list[dict[str, Any]]) -> int:
         """Queue candidates (an applicant already in the campaign is ignored)."""
-        now, added = time.time(), 0
-        for it in items:
-            cur = self._write(
+        now = time.time()
+        rows = [(campaign_id, it["applicant_id"], it["phone"], it.get("name", ""),
+                 json.dumps(it.get("brief") or {}, default=str), now, now) for it in items]
+        with self._lock:                                  # one transaction, not one commit per row
+            before = self.conn.total_changes
+            self.conn.executemany(
                 "INSERT OR IGNORE INTO campaign_items (campaign_id, applicant_id, phone, name, brief, state, "
-                "next_at, created_at, updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)",
-                (campaign_id, it["applicant_id"], it["phone"], it.get("name", ""),
-                 json.dumps(it.get("brief") or {}, default=str), now, now))
-            added += cur.rowcount
-        return added
+                "next_at, created_at, updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)", rows)
+            self.conn.commit()
+            return self.conn.total_changes - before
 
     @staticmethod
     def _item_row(row: Any) -> dict[str, Any]:

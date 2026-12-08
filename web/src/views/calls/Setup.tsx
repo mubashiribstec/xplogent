@@ -48,11 +48,11 @@ export function Setup({ cfg, status, mainModel, presets, secrets, save, toast }:
       <Card title="Costs" description="Estimates for the dashboard and hard caps that stop spending.">
         <div className="form-grid">
           <TextField label="Est. cost per minute ($)" type="number" step="0.001" min={0} value={cfg.cost_per_minute ?? 0}
-            onCommit={(v) => save({ cost_per_minute: Math.max(0, num(v, 0)) })} />
+            onCommit={(v) => { if (v.trim() !== "" && Number.isFinite(Number(v))) save({ cost_per_minute: Math.max(0, Number(v)) }); }} />
           <TextField label="Cost cap per call ($)" type="number" step="0.05" min={0} value={cfg.per_call_cost_cap ?? 0}
-            hint="0 = no cap. The call ends politely at the cap." onCommit={(v) => save({ per_call_cost_cap: Math.max(0, num(v, 0)) })} />
+            hint="0 = no cap. The call ends politely at the cap." onCommit={(v) => { if (v.trim() !== "" && Number.isFinite(Number(v))) save({ per_call_cost_cap: Math.max(0, Number(v)) }); }} />
           <TextField label="Daily cap ($)" type="number" step="1" min={0} value={cfg.daily_cost_cap ?? 0}
-            hint="0 = no cap. No new outbound calls once reached." onCommit={(v) => save({ daily_cost_cap: Math.max(0, num(v, 0)) })} />
+            hint="0 = no cap. No new outbound calls once reached." onCommit={(v) => { if (v.trim() !== "" && Number.isFinite(Number(v))) save({ daily_cost_cap: Math.max(0, Number(v)) }); }} />
         </div>
         {status?.spend_today !== undefined && (
           <p className="fld-hint mt-3">Spent today (estimate): <b>${status.spend_today.toFixed(2)}</b>

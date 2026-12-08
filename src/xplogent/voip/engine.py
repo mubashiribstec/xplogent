@@ -46,6 +46,7 @@ def llm_label(provider: Any) -> str:
 _log = get_logger("voip.engine")
 
 FRAME_BYTES = 320  # 20 ms of 8 kHz 16-bit mono
+HOLD_MAX_S = 20.0  # longest the agent stays paused for a caller talking over it
 MULAW_FRAME = 160  # 20 ms of 8 kHz μ-law
 SendAudio = Callable[[bytes], Awaitable[None]]
 
@@ -353,6 +354,8 @@ class CallSession:
             if task is not None and not task.done() and task is not asyncio.current_task():
                 task.cancel()
         self._speaking = False
+        self._barge_in_pending = False
+        self._release_playback()                 # a hold must never block the voicemail message
         if self.clear_audio:
             with contextlib.suppress(Exception):
                 await self.clear_audio()
@@ -400,12 +403,17 @@ class CallSession:
         if not self.finished.is_set() or not any(e["kind"] == "ended" for e in self.timeline):
             self.event("ended")
         self.finished.set()
+        self._release_playback()
         for task in (self._turn_task, self._watchdog, self._transfer_timer, self._dtmf_timer,
-                     self._hello_task, self._vm_task):
+                     self._hello_task, self._vm_task, self._greeting_task):
             if task and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+        self._drop_stream()
+        if hasattr(self.brain, "settle"):         # a cut-off reply's facts (do-not-call…) first
+            with contextlib.suppress(Exception):
+                await self.brain.settle(5.0)
 
     @property
     def turn_in_progress(self) -> bool:
@@ -750,6 +758,8 @@ class CallSession:
                     self._question_since = time.time() if sentence.rstrip().endswith("?") else 0.0
                     await self._say(sentence)
             except asyncio.CancelledError:
+                if hasattr(self.brain, "turn_cancelled"):
+                    self.brain.turn_cancelled()     # acting tools dropped; recorded facts still saved
                 if reply_parts:     # interrupted: keep what the caller already heard
                     self._record("agent", " ".join(reply_parts) + " …")
                     # ...and so does the model: else its next turn doesn't know what was said.
@@ -987,6 +997,7 @@ class CallSession:
     async def _hangup(self, reason: str = "") -> None:
         self.event("hangup", reason)
         self.finished.set()
+        self._release_playback()
         if self.hangup_cb:
             with contextlib.suppress(Exception):
                 await self.hangup_cb()
@@ -1009,7 +1020,12 @@ class CallSession:
         async def push(frame: bytes) -> None:
             nonlocal play_end
             if not self._play_gate.is_set():
-                await self._play_gate.wait()        # held: the caller is talking over us
+                # Held: the caller is talking over us. Never for long: if nothing releases the
+                # hold (a path that forgot to), playback resumes by itself.
+                try:
+                    await asyncio.wait_for(self._play_gate.wait(), HOLD_MAX_S)
+                except TimeoutError:
+                    self._release_playback()
             if self._gate_reopened:                 # the carrier's buffer was cleared
                 self._gate_reopened = False
                 play_end = loop.time()
@@ -1068,6 +1084,8 @@ class CallSession:
         if busy:
             self._turn_task.cancel()
             await asyncio.wait([self._turn_task])
+        if interrupt:
+            self._release_playback()             # a forced line (time limit, cost cap) is never held
         self._record("agent", text)
         task = asyncio.create_task(self._say(text))
         self._turn_task = task

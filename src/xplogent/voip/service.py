@@ -863,6 +863,13 @@ def recover_interrupted_calls(cfg: Config | None = None, live_ids: set[int] | No
         ids = store.recover_interrupted_calls(live_ids or set())
         for call_id in ids:
             call = store.get_call(call_id) or {}
+            item_id = (call.get("brief") or {}).get("campaign_item_id")
+            item = store.get_item(int(item_id)) if item_id else None
+            if item and item["state"] in ("dialling", "in_call"):
+                # The person was talking to us: never ring them again on the strength of a
+                # crash (they may have said "don't call"). The stale sweep skips a done item.
+                store.update_item(int(item_id), {"state": "done", "last_outcome": "interrupted",
+                                                 "last_call_id": call_id})
             if crm_enabled(cfg) and not call.get("test") and not (call.get("brief") or {}).get("no_crm"):
                 from xplogent.voip.crm import queue_summary
 
@@ -1016,9 +1023,9 @@ class VoipService:
         """A call the CRM asked for (Agent call page) that was busy, rang out or failed at the
         callee: log it and send the CRM a call summary, as a campaign attempt does. Our own
         line failing (credentials, line off) is not the candidate's outcome: nothing is sent."""
-        from xplogent.voip.dialler import line_fault, log_unanswered_call
+        from xplogent.voip.dialler import line_fault, log_unanswered_call, our_fault
 
-        if line_fault(reason):
+        if line_fault(reason) or our_fault(reason):
             return None
         try:
             call_id, outcome = log_unanswered_call(cfg, phone, brief, reason)

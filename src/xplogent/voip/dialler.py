@@ -68,6 +68,24 @@ def line_fault(reason: str) -> bool:
     return bool(_LINE_FAULT.search(reason or ""))
 
 
+# Our side failed for a passing reason (busy line, no RTP port, the carrier or the CRM
+# down, a network timeout): not the callee's answer, so no attempt, no call row, no summary.
+_OUR_FAULT = re.compile(r"too many calls|\bRTP\b:|connection attempts failed|connecterror|can't be reached|can't be checked"
+                        r"|\b(500|502|503|504)\b|timed? ?out|timeouterror|connection (refused|reset|error)"
+                        r"|call to [^:]*:\s*$", re.I)
+OUR_FAULT_RETRIES = 3                    # then it counts as a normal failed attempt (no endless loop)
+OUR_FAULT_WAIT_S = 900
+
+
+def our_fault(reason: str) -> bool:
+    """The dial failed on our side for a passing reason, not because of the callee."""
+    return bool(_OUR_FAULT.search(reason or "")) and not line_fault(reason)
+
+
+def invalid_number(reason: str) -> bool:
+    return bool(re.search(r"not a valid phone number|never dials emergency", reason or "", re.I))
+
+
 def log_unanswered_call(cfg: Config, phone: str, brief: dict[str, Any], reason: str) -> tuple[int, str]:
     """Record a dial that never became a conversation as an ended call, and queue its
     summary for the CRM (which writes the call log and ends the dial lock).
@@ -177,8 +195,12 @@ class Dialler:
     # -- the loop ------------------------------------------------------------------
     async def loop(self) -> None:
         while True:
-            every = float(((load_config().voip or {}).get("campaigns") or {}).get("tick_s", 5))
-            await asyncio.sleep(max(1.0, every))
+            try:
+                every = float(((load_config().voip or {}).get("campaigns") or {}).get("tick_s", 5))
+            except Exception:  # noqa: BLE001 - a bad config value must not stop every campaign
+                _log.exception("campaigns.tick_s unreadable: ticking every 5 s")
+                every = 5.0
+            await asyncio.sleep(max(1.0, every if every == every else 5.0))      # NaN-safe
             try:
                 await self.tick()
             except Exception:  # noqa: BLE001 - keep dialling tomorrow even if today broke
@@ -342,6 +364,11 @@ class Dialler:
         if line_fault(str(res.get("error"))):
             await self._line_fault(cfg, c, item["id"], attempt, phone, lock["lock_token"], str(res.get("error")))
             return "stop"
+        if invalid_number(str(res.get("error"))):
+            await crm.dial_unlock(cfg, phone, lock["lock_token"])
+            return self._skip(cfg, item, str(res.get("error")))
+        if await self._our_fault(cfg, item["id"], attempt, phone, lock["lock_token"], str(res.get("error"))):
+            return "held"
         await self.record_unanswered(cfg, item["id"], str(res.get("error") or "dial failed"))
         return "failed"
 
@@ -357,6 +384,33 @@ class Dialler:
                                       f"refused the call ({error[:160]}). Check the line in Calls → Telephony; "
                                       "nobody's attempts were used up.")
 
+    async def _our_fault(self, cfg: Config, item_id: int, attempt: int, phone: str, lock_token: str,
+                         error: str) -> bool:
+        """Our side failed for a passing reason: put the item back to try again in a while,
+        without using an attempt. After OUR_FAULT_RETRIES in a row it counts as an attempt
+        (False), so a number that always fails can't loop for ever."""
+        if not our_fault(error):
+            return False
+        with Store(cfg.db_path) as store:
+            item = store.get_item(item_id)
+            if item is None:
+                return True
+            brief = dict(item["brief"])
+            faults = int(brief.get("our_faults") or 0) + 1
+            if faults > OUR_FAULT_RETRIES:
+                return False
+            brief["our_faults"] = faults
+            store.update_item(item_id, {"state": "retry_wait", "attempts": max(0, attempt - 1),
+                                        "next_at": time.time() + OUR_FAULT_WAIT_S, "brief": brief,
+                                        "skip_reason": f"our side: {error[:120]}"})
+        if lock_token:
+            try:
+                await crm.dial_unlock(cfg, phone, lock_token)
+            except Exception:  # noqa: BLE001 - the lock expires by itself
+                pass
+        _log.info("campaign item %s: our side failed (%s); trying again later", item_id, error[:120])
+        return True
+
     # -- results ---------------------------------------------------------------------
     async def _dial_upload_item(self, cfg: Config, c: dict[str, Any], item: dict[str, Any], now: float) -> str:
         """An uploaded contact: no CRM at all (no lookup, no dial lock). The local do-not-call
@@ -365,10 +419,13 @@ class Dialler:
         v = cfg.voip or {}
         tz, _ = hours._zone(v, None)
         today = datetime.fromtimestamp(now, tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        if c.get("line") != "extension" and re.fullmatch(r"[0-9*#]{2,6}", phone or ""):
+            return self._skip(cfg, item, "a short extension number: only dialled on the PBX extension line")
         with Store(cfg.db_path) as store:
             if store.is_dnc(phone):
                 return self._skip(cfg, item, "do-not-call list")
-            if store.item_dials_since(item["id"], today.timestamp()) >= UPLOAD_DIALS_PER_DAY:
+            agreed = item.get("last_outcome") == "callback"       # a time the person asked for
+            if not agreed and store.item_dials_since(item["id"], today.timestamp()) >= UPLOAD_DIALS_PER_DAY:
                 tomorrow = today + timedelta(days=1)
                 nxt = hours.next_allowed(v, None, tomorrow) or tomorrow
                 store.update_item(item["id"], {"state": "retry_wait", "next_at": nxt.timestamp(),
@@ -402,6 +459,10 @@ class Dialler:
         if line_fault(str(res.get("error"))):
             await self._line_fault(cfg, c, item["id"], attempt, phone, "", str(res.get("error")))
             return "stop"
+        if invalid_number(str(res.get("error"))):
+            return self._skip(cfg, item, str(res.get("error")))
+        if await self._our_fault(cfg, item["id"], attempt, phone, "", str(res.get("error"))):
+            return "held"
         await self.record_unanswered(cfg, item["id"], str(res.get("error") or "dial failed"))
         return "failed"
 
@@ -416,6 +477,9 @@ class Dialler:
         if line_fault(reason):           # reported after the dial was placed
             await self._line_fault(cfg, campaign, item_id, int(item["attempts"]), item["phone"],
                                    str(item["brief"].get("lock_token") or ""), reason)
+            return
+        if await self._our_fault(cfg, item_id, int(item["attempts"]), item["phone"],
+                                 str(item["brief"].get("lock_token") or ""), reason):
             return
         call_id, outcome = log_unanswered_call(cfg, item["phone"], item["brief"], reason)
         await self.advance(cfg, item_id, outcome, call_id)
@@ -489,5 +553,9 @@ class Dialler:
         live = {(getattr(x.brain, "brief", None) or {}).get("campaign_item_id")
                 for x in getattr(self.service, "active", {}).values()}
         for item in stale:
-            if item["id"] not in live:
+            if item["id"] in live:
+                continue
+            try:
                 await self.record_unanswered(cfg, item["id"], "no answer (the line gave no result)")
+            except Exception:  # noqa: BLE001 - one bad item must not leave the rest stuck
+                _log.exception("stale campaign item %s could not be closed", item["id"])

@@ -265,7 +265,10 @@ export async function getBudget(): Promise<{ budget: Budget; today_spend: number
   return (await fetch("/budget")).json();
 }
 export async function setBudget(b: Budget): Promise<{ ok: boolean; budget: Budget }> {
-  return (await fetch("/budget", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) })).json();
+  const r = await fetch("/budget", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok || out.ok === false) throw new Error(out.error || `budget not saved (HTTP ${r.status})`);
+  return out;
 }
 
 // ── Phone calling agent (VoIP) ────────────────────────────────────────────────

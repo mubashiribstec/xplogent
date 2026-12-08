@@ -8,6 +8,7 @@ Precedence (highest wins):
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -246,8 +247,7 @@ def _migrate_plaintext_secrets() -> None:
             kept = {k: v for k, v in env.items() if not is_secret_key(k)}
             path = env_path()
             if kept:
-                path.write_text("\n".join(f"{k}={v}" for k, v in kept.items()) + "\n",
-                                encoding="utf-8")
+                atomic_write(path, "\n".join(f"{k}={v}" for k, v in kept.items()) + "\n", 0o600)
             elif path.exists():
                 path.unlink()
     except Exception:  # noqa: BLE001 - migration must never break startup
@@ -273,6 +273,29 @@ def load_dotenv() -> None:
         if key and not os.environ.get(key):
             os.environ[key] = value
     _migrate_plaintext_secrets()
+
+
+def atomic_write(path: Path, text: str, mode: int | None = None) -> None:
+    """Write via a temp file in the same folder and ``os.replace``: a crash mid-write leaves
+    the old file whole (a half-written config.yaml could drop server.auth_token)."""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        elif path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def save_env(updates: dict[str, str]) -> None:
@@ -302,12 +325,7 @@ def save_env(updates: dict[str, str]) -> None:
         existing = _read_env_file()
         existing.update({k: v for k, v in plain_updates.items() if v})
         path = env_path()
-        path.write_text("\n".join(f"{k}={v}" for k, v in existing.items()) + "\n",
-                        encoding="utf-8")
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+        atomic_write(path, "\n".join(f"{k}={v}" for k, v in existing.items()) + "\n", 0o600)
 
 
 def delete_env(keys: list[str]) -> None:
@@ -322,7 +340,7 @@ def delete_env(keys: list[str]) -> None:
     existing = _read_env_file()
     if any(k in existing for k in keys):
         kept = {k: v for k, v in existing.items() if k not in keys}
-        env_path().write_text("".join(f"{k}={v}\n" for k, v in kept.items()), encoding="utf-8")
+        atomic_write(env_path(), "".join(f"{k}={v}\n" for k, v in kept.items()), 0o600)
     for k in keys:
         os.environ.pop(k, None)
 
@@ -337,7 +355,7 @@ def save_user_config(updates: dict[str, Any]) -> dict[str, Any]:
     path = xplogent_home() / "config.yaml"
     current = _load_yaml(path)
     merged = _deep_merge(current, updates)
-    path.write_text(yaml.safe_dump(merged, sort_keys=False), encoding="utf-8")
+    atomic_write(path, yaml.safe_dump(merged, sort_keys=False))
     return merged
 
 
