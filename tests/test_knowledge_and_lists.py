@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 from tests.conftest import ScriptedProvider
+from tests.test_dialler import mock  # noqa: F401 - fixture
 from tests.test_standalone_campaigns import _client, _send, _upload_campaign, crm_off  # noqa: F401
 from xplogent.core.config import load_config, save_user_config
 from xplogent.memory.store import Store
@@ -214,3 +215,39 @@ async def test_a_call_training_item_is_indexed_and_used_by_the_playbook(api, mon
         item = s.get_training_item(item_id)
         assert item["status"] == "done" and item["doc_id"]
         assert [t for t in s.training_transcripts(("recording", "call")) if "shifts start at eight" in t["transcript"]]
+
+
+# ── review follow-up: a CRM campaign's opening and Q&A reach REAL dials ──────
+async def test_a_real_crm_dial_carries_the_campaign_opening_and_answers(mock):  # noqa: F811
+    """The CRM dial path built its brief by hand, so the opening line, agent name and Q&A only
+    reached tests and the preview. Go through Dialler.tick, as a real call does."""
+    from tests.test_dialler import FakeService, campaign
+    from xplogent.voip.dialler import Dialler
+    from xplogent.voip.qa import qa_section
+    from xplogent.voip.service import opening_greeting
+
+    cid = campaign(opening="Good {time_of_day}, may I speak with [Full Name]?", agent_name="Emma",
+                   faq=[{"q": "Is it nights?", "a": "Days only."}])
+    svc = FakeService()
+    await Dialler(svc).tick()
+    brief = svc.dialled[0][1]["brief"]
+    assert brief["opening"].startswith("Good {time_of_day}") and brief["agent_name"] == "Emma"
+    assert brief["faq"] == [{"q": "Is it nights?", "a": "Days only."}]
+    assert brief["campaign_id"] == cid and brief["campaign_item_id"] and brief["attempt"] == 1
+    assert brief["lock_token"] and brief["sale"]["salary"] and brief["candidate"]["first_name"] == "Sarah"
+
+    v = load_config().voip
+    line, _ = opening_greeting(v, {"direction": "outbound", "brief": brief}, None, {"first_name": "Sarah"}, None)
+    assert "may i speak with sarah" in line.lower() and "AI assistant" in line and "[Full Name]" not in line
+    assert "Days only." in qa_section(v.get("common_qa"), brief["faq"])
+
+
+async def test_a_crm_campaign_without_an_opening_keeps_the_identity_line(mock):  # noqa: F811
+    from tests.test_dialler import FakeService, campaign
+    from xplogent.voip.dialler import Dialler
+
+    campaign()
+    svc = FakeService()
+    await Dialler(svc).tick()
+    brief = svc.dialled[0][1]["brief"]
+    assert "opening" not in brief and "faq" not in brief

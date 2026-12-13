@@ -365,7 +365,9 @@ class Dialler:
             return "stop"
         p = policy(c)
         attempt = int(item["attempts"]) + 1
-        brief = {**item["brief"], "campaign_id": c["id"], "campaign_item_id": item["id"], "attempt": attempt,
+        # Through campaign_brief, as uploads, tests and the preview do: the campaign's own opening
+        # line, agent name and Q&A must reach real calls too, not only tests.
+        brief = {**campaign_brief(c, item["brief"]), "campaign_item_id": item["id"], "attempt": attempt,
                  "final_attempt": attempt >= p["max_attempts"], "max_call_seconds": max_s,
                  "per_call_cost_cap": float(c.get("per_call_cost_cap") or 0), "lock_token": lock["lock_token"]}
         with Store(cfg.db_path) as store:
