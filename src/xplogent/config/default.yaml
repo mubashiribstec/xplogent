@@ -211,6 +211,7 @@ voip:
   company: "our company"
   greeting: "Hello, thanks for calling {company}. You're speaking with an AI assistant, and this call is transcribed. How can I help you?"
   queue_greeting: ""               # optional greeting for callers who came through a PBX queue (blank = the greeting above); the AI/recording disclosure is still added
+  common_qa: []                    # Common questions for every call: [{q, a}] (Knowledge page; a campaign can add its own)
   disclose_ai: true                # system injects the AI disclosure into the greeting if the greeting text doesn't already contain it (UK/EU transparency); set false only where disclosure is handled another way
   model: ""                        # LLM for calls; blank = use `model`. Pick a small fast streaming model.
   transfer_number: ""              # human hand-off number (E.164), e.g. +15551234567

@@ -204,6 +204,13 @@ def _campaign_fields(body: dict, current: dict | None = None) -> tuple[dict, str
         if body["transfer_to"] and not target:
             return {}, "transfer_to must be an extension or queue number (e.g. 201, 600) or a +country number"
         out["transfer_to"] = target
+    if "faq" in body:
+        from xplogent.voip.qa import clean_qa
+
+        pairs, problem = clean_qa(body["faq"])
+        if problem:
+            return {}, problem
+        out["faq"] = pairs
     return out, ""
 
 
@@ -230,7 +237,7 @@ def _campaign_view(store, c: dict, cfg) -> dict:
     tz, _ = hours._zone(cfg.voip or {}, None)
     midnight = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     preview = ""
-    if c.get("source") == "upload":
+    if c.get("source") == "upload" or str(c.get("opening") or "").strip():
         from xplogent.voip.dialler import campaign_brief
         from xplogent.voip.service import outreach_opening
 
@@ -295,8 +302,11 @@ def _create_upload_campaign(fields: dict) -> dict:
 @router.post("/voip/campaigns/{campaign_id}/items/upload")
 async def voip_campaign_upload(campaign_id: int, request: Request, file: UploadFile):
     """An Excel (.xlsx) or CSV list of Name + Phone for an upload campaign. Bad rows are skipped
-    and reported; numbers already in the campaign are skipped."""
+    and reported; numbers already in the campaign are skipped, or with ``?requeue=1`` ("call
+    again") put back in the queue as new (never a do-not-call number or one in a call)."""
     from xplogent.voip import upload
+
+    requeue = str(request.query_params.get("requeue") or "").lower() in ("1", "true", "yes", "on")
 
     try:
         if int(request.headers.get("content-length") or 0) > upload.MAX_BYTES + 64 * 1024:
@@ -319,14 +329,77 @@ async def voip_campaign_upload(campaign_id: int, request: Request, file: UploadF
 
     def queue() -> dict:
         with Store(cfg.db_path) as store:
-            res = upload.queue_contacts(store, campaign_id, parsed, line=str(c.get("line") or ""))
+            res = upload.queue_contacts(store, campaign_id, parsed, line=str(c.get("line") or ""),
+                                        requeue=requeue, filename=file.filename or "")
             res["campaign"] = _campaign_view(store, store.get_campaign(campaign_id), cfg)
             return res
 
     out = await asyncio.to_thread(queue)
     deps.audit_event("voip_campaign_upload", target=f"{campaign_id}: +{out['added']} "
-                     f"({out['duplicates_skipped']} duplicate, {out['invalid_total']} invalid)", risk="medium")
+                     f"({out['requeued']} called again, {out['duplicates_skipped']} duplicate, "
+                     f"{out['invalid_total']} invalid)", risk="medium")
     return out
+
+
+@router.get("/voip/campaigns/{campaign_id}/uploads")
+async def voip_campaign_uploads(campaign_id: int) -> dict:
+    """Every list uploaded to this campaign: file, when, and what it added."""
+    with Store(load_config().db_path) as store:
+        return {"uploads": store.list_uploads(campaign_id)}
+
+
+@router.delete("/voip/campaigns/{campaign_id}/uploads/{upload_id}")
+async def voip_campaign_upload_delete(campaign_id: int, upload_id: int) -> dict:
+    """Remove an upload and the entries it added (anyone being called right now stays).
+    Call records are kept: delete those in the CDR Report."""
+    cfg = load_config()
+    with Store(cfg.db_path) as store:
+        res = store.delete_upload(campaign_id, upload_id)
+        view = _campaign_view(store, store.get_campaign(campaign_id), cfg) if store.get_campaign(campaign_id) else None
+    deps.audit_event("voip_campaign_upload_delete", target=f"{campaign_id}/{upload_id}: -{res['removed']}",
+                     risk="medium")
+    return {"ok": True, **res, "campaign": view}
+
+
+@router.delete("/voip/campaigns/{campaign_id}/items/{item_id}")
+async def voip_campaign_item_delete(campaign_id: int, item_id: int):
+    with Store(load_config().db_path) as store:
+        problem = store.delete_item(campaign_id, item_id)
+    if problem:
+        return JSONResponse({"ok": False, "error": problem}, status_code=409)
+    deps.audit_event("voip_campaign_item_delete", target=f"{campaign_id}/{item_id}", risk="medium")
+    return {"ok": True}
+
+
+@router.delete("/voip/campaigns/{campaign_id}/items")
+async def voip_campaign_items_clear(campaign_id: int) -> dict:
+    """Empty the campaign's list and its upload history (anyone being called right now stays)."""
+    with Store(load_config().db_path) as store:
+        res = store.clear_items(campaign_id)
+    deps.audit_event("voip_campaign_items_clear", target=f"{campaign_id}: -{res['removed']}", risk="high")
+    return {"ok": True, **res}
+
+
+@router.get("/voip/qa")
+async def voip_qa() -> dict:
+    """The Common questions: asked on many calls, with the answer to give (every call)."""
+    from xplogent.voip.qa import MAX_A, MAX_PAIRS, MAX_Q
+
+    return {"qa": list((load_config().voip or {}).get("common_qa") or []),
+            "limits": {"pairs": MAX_PAIRS, "question": MAX_Q, "answer": MAX_A}}
+
+
+@router.put("/voip/qa")
+async def voip_qa_save(body: dict):
+    from xplogent.core.config import save_user_config
+    from xplogent.voip.qa import clean_qa
+
+    pairs, problem = clean_qa((body or {}).get("qa"))
+    if problem:
+        return JSONResponse({"ok": False, "error": problem}, status_code=400)
+    save_user_config({"voip": {"common_qa": pairs}})     # a list replaces the stored one
+    deps.audit_event("voip_common_qa", target=f"{len(pairs)} questions")
+    return {"ok": True, "qa": pairs}
 
 
 @router.post("/voip/campaigns/{campaign_id}/test-call")
@@ -802,6 +875,88 @@ async def voip_call(call_id: int) -> dict:
     with Store(load_config().db_path) as store:
         out = store.get_call(call_id)
     return {"call": out}
+
+
+def _delete_calls(ids: list[int]) -> dict:
+    """Delete call records (transcript, diagnostics, recording file). A live call is refused."""
+    from pathlib import Path
+
+    from xplogent.voip.recording import recordings_dir
+    from xplogent.voip.service import get_service
+
+    live = set(get_service().active)
+    wanted = [int(i) for i in ids]
+    refused = [i for i in wanted if i in live]
+    with Store(load_config().db_path) as store:
+        gone = store.delete_calls([i for i in wanted if i not in live])
+    base = recordings_dir().resolve()
+    for row in gone:
+        path = Path(row["recording"]) if row["recording"] else None
+        with contextlib.suppress(OSError):
+            if path is not None and path.is_file() and base in path.resolve().parents:
+                path.unlink()
+    return {"deleted": [r["id"] for r in gone], "refused_live": refused}
+
+
+@router.delete("/voip/calls/{call_id}")
+async def voip_call_delete(call_id: int):
+    res = _delete_calls([call_id])
+    if res["refused_live"]:
+        return JSONResponse({"ok": False, "error": "this call is still going on: end it first"}, status_code=409)
+    if not res["deleted"]:
+        return JSONResponse({"ok": False, "error": "no such call"}, status_code=404)
+    deps.audit_event("voip_call_delete", target=str(call_id), risk="high")
+    return {"ok": True, **res}
+
+
+@router.post("/voip/calls/delete")
+async def voip_calls_delete(body: dict) -> dict:
+    """Delete several call records at once (the CDR Report's "Delete selected")."""
+    try:
+        ids = [int(i) for i in (body or {}).get("ids") or []][:1000]
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "ids must be call numbers"}
+    res = _delete_calls(ids)
+    deps.audit_event("voip_calls_delete", target=f"{len(res['deleted'])} call(s)", risk="high")
+    return {"ok": True, **res}
+
+
+@router.post("/voip/calls/delete-tests")
+async def voip_calls_delete_tests() -> dict:
+    """Delete every test call (browser tests, test numbers, campaign tests)."""
+    with Store(load_config().db_path) as store:
+        ids = store.test_call_ids()
+    res = _delete_calls(ids)
+    deps.audit_event("voip_calls_delete_tests", target=f"{len(res['deleted'])} test call(s)", risk="high")
+    return {"ok": True, **res}
+
+
+@router.post("/voip/calls/{call_id}/training")
+async def voip_call_to_training(call_id: int):
+    """Use this call to train the agent: its transcript becomes training material (searched
+    during calls, and read when the playbook is built from calls)."""
+    from datetime import datetime
+
+    from xplogent.voip import training
+
+    with Store(load_config().db_path) as store:
+        call = store.get_call(call_id)
+        if call is None:
+            return JSONResponse({"ok": False, "error": "no such call"}, status_code=404)
+        turns = call.get("turns") or []
+        if not turns:
+            return JSONResponse({"ok": False, "error": "this call has no transcript"}, status_code=400)
+        when = datetime.fromtimestamp(float(call.get("started_at") or 0)).strftime("%Y-%m-%d %H:%M")
+        lines = [f"Call {call_id} ({call.get('direction', '')}, {when}), outcome: {call.get('outcome') or '-'}", ""]
+        lines += [f"{'Agent' if t.get('speaker') == 'agent' else 'Caller'}: {t.get('text', '')}" for t in turns]
+        folder = training.training_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"call-{call_id}-{int(time.time())}.txt"
+        path.write_text("\n".join(lines), encoding="utf-8")
+        item_id = store.add_training_item("call", f"Call {call_id} · {when}", str(path), path.stat().st_size)
+    _kick_training()
+    deps.audit_event("voip_call_to_training", target=str(call_id))
+    return {"ok": True, "item_id": item_id}
 
 
 @router.get("/voip/calls/{call_id}/debug")

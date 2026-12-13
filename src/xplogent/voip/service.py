@@ -106,7 +106,7 @@ def render_script(text: str, *, full_name: str = "", first_name: str = "", agent
     me = f"{agent_name}, {company}'s AI assistant" if agent_name else f"{company}'s AI assistant"
     out = text or ""
     out = re.sub(r"good\s+morning\s*/\s*afternoon(?:\s*/\s*evening)?", f"Good {tod}", out, flags=re.I)
-    for pattern, value in ((r"\[\s*candidate'?s?\s+name\s*\]", who),
+    for pattern, value in ((r"\[\s*(?:candidate'?s?|full)\s+name\s*\]", who),
                            (r"\[\s*your\s+name\s*\]", me),
                            (r"\[\s*(?:first\s+)?name\s*\]", first_name or who)):
         out = re.sub(pattern, lambda _m, v=value: v, out, flags=re.I)
@@ -167,8 +167,10 @@ def opening_greeting(v: dict[str, Any], info: dict[str, Any], contact: dict[str,
     out_cfg = v.get("outbound") or {}
     first_name = variables.get("first_name") or (str((contact or {}).get("name") or "").split() or [""])[0]
     brief = info.get("brief") if isinstance(info.get("brief"), dict) else {}
-    if is_outbound(info) and brief.get("source") == "upload":
-        # The campaign's own opening line (the disclosure is put in if it isn't there).
+    if is_outbound(info) and (brief.get("source") == "upload"
+                              or (brief.get("campaign_id") and str(brief.get("opening") or "").strip())):
+        # The campaign's own opening line (the disclosure is put in if it isn't there). A CRM
+        # campaign without one keeps the identity line below.
         return outreach_opening(v, brief), first_name
     if is_outbound(info) and out_cfg.get("identity_check", True) and first_name and not realtime_mode:
         # Privacy: who are we speaking to, before any word about a job or an application.
@@ -527,6 +529,8 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
 
     brain.outreach = outreach
     brain.max_sentences = int(brief.get("max_sentences") or 0) if outreach else 0
+    from xplogent.voip.qa import qa_section
+    brain.qa_text = qa_section(v.get("common_qa"), brief.get("faq"))
     brain.context_query = call_context_query(v, brief, contact)
     start_name = str((contact or {}).get("name") or ((brief.get("candidate") or {}).get("name")) or "")
     if start_name:

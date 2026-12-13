@@ -28,3 +28,9 @@ export function useSubRoute<T extends string>(page: string, allowed: readonly T[
   const sub = (parts[0] === page && allowed.includes(parts[1] as T) ? parts[1] : fallback) as T;
   return [sub, useCallback((s: T) => go(`${page}/${s}`), [go, page])];
 }
+
+/** A query value from the hash ("#/knowledge?doc=12" → hashParam("doc") = "12"). */
+export function hashParam(name: string): string {
+  const q = location.hash.split("?")[1] ?? "";
+  return new URLSearchParams(q).get(name) ?? "";
+}

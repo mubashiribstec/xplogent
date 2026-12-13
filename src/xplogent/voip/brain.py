@@ -449,6 +449,7 @@ class CallBrain:
         self.outreach = False           # a short call from an uploaded list (standalone campaign)
         self.sentences_said = 1         # ours so far, the opening line counted
         self.max_sentences = 0          # outreach: 0 = no cap (follow the script, short replies)
+        self.qa_text = ""               # APPROVED ANSWERS: common questions + the campaign's (voip/qa.py)
         self._turn: _Turn | None = None
         self._unrecorded: list[str] | None = None   # sentences said since the last recorded round
         self._producers: set[asyncio.Task] = set()
@@ -554,6 +555,8 @@ class CallBrain:
         else:
             parts.append("CUSTOMER: unknown caller (ask politely for their name if needed).")
         parts += brief_sections(self.brief)
+        if self.qa_text:
+            parts.append(self.qa_text)
         if self.previous_calls:
             parts.append(previous_calls_section(self.previous_calls))
         if self.inbound and not self.identity_check:

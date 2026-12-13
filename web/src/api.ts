@@ -235,7 +235,11 @@ export async function getSkillHistory(limit = 50): Promise<{ events: SkillEvent[
 }
 
 // ── Documents / RAG ───────────────────────────────────────────────────────────
-export interface DocInfo { id: number; source: string; title: string; chunks: number; created_at: number; }
+export interface DocInfo {
+  id: number; source: string; title: string; chunks: number; created_at: number;
+  /** Where it came from: pasted, file (a server path), upload (from the browser), training. */
+  kind?: "pasted" | "file" | "upload" | "training" | "qa"; size?: number; preview?: string; training_id?: number;
+}
 export async function getDocs(): Promise<{ documents: DocInfo[] }> {
   return (await fetch("/docs")).json();
 }
@@ -247,6 +251,36 @@ export async function searchDocs(q: string): Promise<{ hits: any[] }> {
 }
 export async function deleteDoc(id: number) {
   await fetch(`/docs/${id}`, { method: "DELETE" });
+}
+async function jsonOrError(r: Response): Promise<any> {
+  const out = await r.json().catch(() => ({}));
+  if (r.ok) return out;
+  return { ...out, ok: false, error: out?.error || (typeof out?.detail === "string" ? out.detail : "") || `HTTP ${r.status}` };
+}
+/** One document's full text, for reading and editing. */
+export async function getDoc(id: number): Promise<{ ok: boolean; error?: string; document: DocInfo; text: string; pieces: string[] }> {
+  return jsonOrError(await fetch(`/docs/${id}`));
+}
+/** Save an edited document: checked (no secrets, size) and re-indexed. */
+export async function saveDoc(id: number, title: string, content: string): Promise<{ ok: boolean; error?: string; chunks?: number }> {
+  return jsonOrError(await fetch(`/docs/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title, content }) }));
+}
+/** A .txt / .md / .csv (question,answer) / .pdf file from this computer. */
+export async function uploadDoc(file: File): Promise<{ ok: boolean; error?: string; chunks?: number; skipped?: number }> {
+  const form = new FormData();
+  form.append("file", file);
+  return jsonOrError(await fetch("/docs/upload", { method: "POST", body: form }));
+}
+
+// ── Approved answers (Common questions for every call; a campaign has its own too) ──
+export interface QaPair { q: string; a: string }
+export async function getCommonQa(): Promise<{ qa: QaPair[]; limits: { pairs: number; question: number; answer: number } }> {
+  return (await fetch("/voip/qa")).json();
+}
+export async function saveCommonQa(qa: QaPair[]): Promise<{ ok: boolean; error?: string; qa?: QaPair[] }> {
+  return jsonOrError(await fetch("/voip/qa", { method: "PUT", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ qa }) }));
 }
 
 // ── Analytics ─────────────────────────────────────────────────────────────────
@@ -473,22 +507,46 @@ export interface Campaign {
   max_call_seconds: number; consent_basis: "applied" | "registered" | "cold"; cold_signoff: { by?: string; at?: number };
   paused_reason: string; counts: Record<string, number>; spend_today: number; calls_last_minute: number;
   enable_problem: string; source?: "crm" | "upload"; script?: string; transfer_to?: string;
-  agent_name?: string; opening?: string; max_sentences?: number; opening_preview?: string;
+  agent_name?: string; opening?: string; max_sentences?: number; opening_preview?: string; faq?: QaPair[];
 }
 /** Ring a test number with a campaign's script (a test: no dial lock, not counted, the list unchanged). */
 export const testCampaignCall = (id: number, number: string, name: string) =>
   postJSON<{ ok: boolean; error?: string; state?: string; call_id?: number }>(`/voip/campaigns/${id}/test-call`, { number, name });
 export interface UploadResult {
-  ok: boolean; error?: string; added?: number; duplicates_skipped?: number;
+  ok: boolean; error?: string; added?: number; requeued?: number; duplicates_skipped?: number; dnc_skipped?: number;
   invalid?: { row: number; reason: string }[]; invalid_total?: number;
 }
-/** An Excel (.xlsx) or CSV list of Name + Phone for an upload campaign. */
-export async function uploadCampaignList(id: number, file: File): Promise<UploadResult> {
+/** An Excel (.xlsx) or CSV list of Name + Phone for an upload campaign. ``requeue``: numbers
+ *  already on the list are called again (never a do-not-call number). */
+export async function uploadCampaignList(id: number, file: File, requeue = false): Promise<UploadResult> {
   const form = new FormData();
   form.append("file", file);
-  const r = await fetch(`/voip/campaigns/${id}/items/upload`, { method: "POST", body: form });
+  const r = await fetch(`/voip/campaigns/${id}/items/upload${requeue ? "?requeue=1" : ""}`, { method: "POST", body: form });
   try { return await r.json(); } catch { return { ok: false, error: `upload failed (HTTP ${r.status})` }; }
 }
+export interface CampaignUpload {
+  id: number; filename: string; added: number; requeued: number; duplicates: number; invalid: number;
+  on_list: number; created_at: number;
+}
+export const getCampaignUploads = async (id: number): Promise<{ uploads: CampaignUpload[] }> =>
+  (await fetch(`/voip/campaigns/${id}/uploads`)).json();
+export const deleteCampaignUpload = async (id: number, uploadId: number):
+  Promise<{ ok: boolean; error?: string; removed?: number; kept_live?: number }> =>
+  jsonOrError(await fetch(`/voip/campaigns/${id}/uploads/${uploadId}`, { method: "DELETE" }));
+export const deleteCampaignItem = async (id: number, itemId: number): Promise<{ ok: boolean; error?: string }> =>
+  jsonOrError(await fetch(`/voip/campaigns/${id}/items/${itemId}`, { method: "DELETE" }));
+export const clearCampaignItems = async (id: number): Promise<{ ok: boolean; error?: string; removed?: number; kept_live?: number }> =>
+  jsonOrError(await fetch(`/voip/campaigns/${id}/items`, { method: "DELETE" }));
+
+// ── Call records: delete, or use one to train the agent ───────────────────────
+export const deleteCall = async (id: number): Promise<{ ok: boolean; error?: string }> =>
+  jsonOrError(await fetch(`/voip/calls/${id}`, { method: "DELETE" }));
+export const deleteCalls = (ids: number[]) =>
+  postJSON<{ ok: boolean; error?: string; deleted?: number[]; refused_live?: number[] }>("/voip/calls/delete", { ids });
+export const deleteTestCalls = () =>
+  postJSON<{ ok: boolean; error?: string; deleted?: number[]; refused_live?: number[] }>("/voip/calls/delete-tests");
+export const callToTraining = (id: number) =>
+  postJSON<{ ok: boolean; error?: string; item_id?: number }>(`/voip/calls/${id}/training`);
 export interface CampaignItem {
   id: number; applicant_id: number; phone: string; name: string; state: string; attempts: number; next_at: number;
   last_outcome: string; last_call_id: number | null; skip_reason: string; updated_at: number; distance_miles?: number;
@@ -716,7 +774,7 @@ export async function getGuidePage(slug: string): Promise<{ content: string }> {
 
 // ── Phone agent training ─────────────────────────────────────────────────────
 export interface TrainingItem {
-  id: number; kind: "recording" | "document" | "qa"; filename: string; size: number;
+  id: number; kind: "recording" | "document" | "qa" | "call"; filename: string; size: number;
   status: "queued" | "processing" | "done" | "error"; progress: number; error: string;
   chunks: number; doc_id: number | null; options: { layout?: string }; has_transcript?: boolean;
   transcript?: string; created_at: number;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FileAudio, FileQuestion, FileText, GraduationCap, RefreshCw, RotateCcw, Trash2, Upload, Wand2 } from "lucide-react";
+import { FileAudio, FileQuestion, FileText, GraduationCap, PhoneCall, RefreshCw, RotateCcw, Trash2, Upload, Wand2 } from "lucide-react";
 import {
   buildPlaybook, deleteTrainingItem, getPlaybook, getTraining, getTrainingItem, PlaybookJob, retryTrainingItem,
   savePlaybook, TrainingItem, uploadTraining,
@@ -7,8 +7,8 @@ import {
 import { useToast } from "../components/Toast";
 import { useConfirm } from "../ui/confirm";
 
-const KIND_ICON = { recording: FileAudio, document: FileText, qa: FileQuestion } as const;
-const KIND_LABEL = { recording: "Call recording", document: "Script / document", qa: "Q&A sheet" } as const;
+const KIND_ICON = { recording: FileAudio, document: FileText, qa: FileQuestion, call: PhoneCall } as const;
+const KIND_LABEL = { recording: "Call recording", document: "Script / document", qa: "Q&A sheet", call: "From a call" } as const;
 const ACCEPT = ".wav,.mp3,.m4a,.ogg,.oga,.opus,.flac,.webm,.aac,.mp4,.txt,.md,.pdf,.html,.json,.csv,.tsv";
 const fmtSize = (n: number) => (n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 
@@ -95,7 +95,9 @@ export function Training() {
           </div>
         </div>
         <p className="dim">Teach the phone agent from your real material. Everything here is added to the knowledge
-          the agent searches during calls; the playbook below is read before every call.</p>
+          the agent searches during calls (see and edit it under <a href="#/knowledge">Knowledge</a>); the playbook below is
+          read before every call. Questions with a set answer go in <a href="#/knowledge">Knowledge → Common questions</a>,
+          and a good real call can be added from the <a href="#/cdr">CDR Report</a> (open the call → Add to training).</p>
 
         <div className={`card${drag ? " drop-active" : ""}`} data-tour="training-upload"
           onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
@@ -151,7 +153,9 @@ export function Training() {
                           : <span className={`badge ${it.status === "done" ? "ok" : it.status === "error" ? "bad" : ""}`}>{it.status}</span>}
                         {it.error && <div className={it.status === "error" ? "err" : "dim"} style={{ fontSize: 12 }}>{it.error}</div>}
                       </td>
-                      <td>{it.status === "done" ? `${it.chunks} piece${it.chunks === 1 ? "" : "s"}` : "—"}</td>
+                      <td>{it.status === "done" ? <>{`${it.chunks} piece${it.chunks === 1 ? "" : "s"}`}
+                        {it.doc_id ? <> · <a href={`#/knowledge?doc=${it.doc_id}`} title="Read or edit what the agent learnt from it">
+                          view / edit</a></> : null}</> : "—"}</td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         {(it.status === "error" || it.status === "done") && it.kind === "recording" && (
                           <button className="icon-btn" title="Transcribe again (switch agent channel)" aria-label="transcribe again"

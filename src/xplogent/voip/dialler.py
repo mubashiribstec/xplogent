@@ -146,6 +146,10 @@ def campaign_brief(c: dict[str, Any], base: dict[str, Any] | None = None, *, tes
     else:
         b.setdefault("sale", c.get("sale") or {})
         b.setdefault("sale_id", c.get("sale_id"))
+        if str(c.get("opening") or "").strip():          # optional: else the identity line
+            b.update(opening=str(c["opening"]), agent_name=str(c.get("agent_name") or ""))
+    if c.get("faq"):
+        b["faq"] = list(c["faq"])
     if test:
         b["test_campaign"] = True
         for key in ("campaign_item_id", "attempt", "final_attempt", "lock_token"):

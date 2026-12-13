@@ -727,3 +727,17 @@ details.card[open] > summary { margin-bottom: var(--s3); }
   .kv dd { margin-bottom: 6px; }
   .search-btn { border: 0; background: none; padding: 0; width: 40px; justify-content: center; }
 }
+
+/* ── Q&A editor and knowledge-base list ─────────────────────────────────── */
+.qa-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto; gap: 10px; align-items: start;
+  padding: 8px 0; border-bottom: 1px solid var(--border, rgba(127,127,127,.2)); }
+.qa-row input, .qa-row textarea { width: 100%; }
+.qa-row .x { margin-top: 22px; }
+@media (max-width: 640px) { .qa-row { grid-template-columns: minmax(0, 1fr) auto; } .qa-row > .bud:nth-child(2) { grid-column: 1 / 2; } }
+.doc-list { width: 100%; border-collapse: collapse; }
+.doc-list th, .doc-list td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border, rgba(127,127,127,.2)); vertical-align: top; }
+.doc-list tr.sel td { background: var(--accent-soft, rgba(80,120,255,.08)); }
+.doc-list td.preview { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doc-list button.linkx { text-align: left; }
+.table-scroll { overflow-x: auto; max-width: 100%; }
+.mb-2 { margin-bottom: var(--s2, 8px); }

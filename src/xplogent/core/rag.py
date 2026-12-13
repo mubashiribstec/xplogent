@@ -189,8 +189,10 @@ async def ingest_path(store, embedder: Embedder, path: str) -> dict[str, Any]:
             "refused": refused}
 
 
-async def ingest_text(store, embedder: Embedder, content: str, title: str = "pasted") -> dict[str, Any]:
-    """Pasted text: the same rules as a file (secret names and content, size)."""
+async def ingest_text(store, embedder: Embedder, content: str, title: str = "pasted",
+                      source: str = "", pieces: list[str] | None = None) -> dict[str, Any]:
+    """Pasted text: the same rules as a file (secret names and content, size). ``source`` says
+    where it came from (default: the title); ``pieces`` are ready-made chunks (a Q&A sheet)."""
     if len(content) > MAX_TEXT_CHARS:
         return {"ok": False, "error": f"too long: more than {MAX_TEXT_CHARS:,} characters"}
     if is_sensitive(Path(title or "pasted")):
@@ -200,12 +202,50 @@ async def ingest_text(store, embedder: Embedder, content: str, title: str = "pas
     h = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()
     if store.doc_exists(h):
         return {"ok": True, "ingested": [], "skipped": 1, "chunks": 0}
-    doc_id = store.add_document(title, title, h)
-    pieces = chunk_text(content)
+    doc_id = store.add_document(source or title, title, h)
+    pieces = pieces or chunk_text(content)
     vecs = await embedder.embed(pieces)
     for i, (piece, vec) in enumerate(zip(pieces, vecs, strict=False)):
         store.add_chunk(doc_id, i, piece, vec)
-    return {"ok": True, "ingested": [title], "skipped": 0, "chunks": len(pieces)}
+    return {"ok": True, "ingested": [title], "skipped": 0, "chunks": len(pieces), "doc_id": doc_id}
+
+
+def check_text(content: str, title: str = "") -> str:
+    """Why this text can't go into the knowledge base ("" = it can)."""
+    if not content.strip():
+        return "the text is empty"
+    if len(content) > MAX_TEXT_CHARS:
+        return f"too long: more than {MAX_TEXT_CHARS:,} characters"
+    if title and is_sensitive(Path(title)):
+        return "the title looks like a credentials file"
+    if found := secret_in_text(content):
+        return f"it contains {found}: not added to the knowledge base"
+    return ""
+
+
+async def replace_text(store, embedder: Embedder, doc_id: int, title: str, content: str) -> dict[str, Any]:
+    """An edited document: checked like new text, then re-chunked and re-embedded."""
+    if problem := check_text(content, title):
+        return {"ok": False, "error": problem}
+    pieces = chunk_text(content)
+    vecs = await embedder.embed(pieces)
+    digest = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()
+    store.replace_document(doc_id, title or "untitled", digest, pieces, vecs)
+    return {"ok": True, "chunks": len(pieces)}
+
+
+def doc_kind(source: str, title: str) -> str:
+    """Where a document came from, for the Knowledge page."""
+    source = source or ""
+    if source.startswith("voip-training:"):
+        return "training"
+    if source.startswith("upload:"):
+        return "upload"
+    if source.startswith("qa:"):
+        return "qa"
+    if source == title or not ("/" in source or "\\" in source):
+        return "pasted"
+    return "file"
 
 
 async def backfill_embeddings(store, embedder: Embedder, limit: int = 64) -> int:

@@ -69,7 +69,9 @@ def create_app():
                 ext_task.cancel()
             await sip_mod.shutdown()
 
-    app = FastAPI(title="Xplogent Agent API", version="0.1.0", lifespan=lifespan)
+    # Swagger lives at /api-docs: "/docs" is the knowledge base (it used to shadow GET /docs).
+    app = FastAPI(title="Xplogent Agent API", version="0.1.0", lifespan=lifespan,
+                  docs_url="/api-docs", redoc_url=None)
     # No wildcard CORS: the dashboard is served same-origin. Only explicitly configured
     # origins (server.allowed_origins / XPLOGENT_ALLOWED_ORIGINS, plus the Vite dev server)
     # may make cross-origin calls.

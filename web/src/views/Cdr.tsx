@@ -1,9 +1,14 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ChevronDown, ChevronLeft, ChevronRight, Download, FileSpreadsheet, PhoneIncoming, PhoneOutgoing, RefreshCw,
+  ChevronDown, ChevronLeft, ChevronRight, Download, FileSpreadsheet, GraduationCap, PhoneIncoming, PhoneOutgoing,
+  RefreshCw, Trash2,
 } from "lucide-react";
-import { type CallTurn, type CdrFilters, type CdrRow, type CdrTotals, downloadCdrCsv, getCall, getCdr } from "../api";
+import {
+  type CallTurn, type CdrFilters, type CdrRow, type CdrTotals, callToTraining, deleteCall, deleteCalls, deleteTestCalls,
+  downloadCdrCsv, getCall, getCdr,
+} from "../api";
 import { useToast } from "../components/Toast";
+import { useConfirm } from "../ui/confirm";
 import { Badge, Button, EmptyState, Field, SelectField, Switch } from "../ui";
 import { CRM_TONE, CallDetail } from "./calls/Overview";
 import { fmtTime, visibleInterval } from "./calls/shared";
@@ -55,6 +60,8 @@ export function Cdr() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<number | null>(null);
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const confirm = useConfirm();
   const [turns, setTurns] = useState<CallTurn[]>([]);
 
   const set = (u: Partial<Saved>) => { setF((old) => ({ ...old, ...u })); setPage(1); };
@@ -85,6 +92,35 @@ export function Cdr() {
     setTurns([]);
     getCall(open).then((r) => setTurns(r.call?.turns ?? [])).catch(() => {});
   }, [open]);
+
+  const toggle = (id: number) => setPicked((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const NO_UNDO = "The call record, its transcript and its recording are deleted. There is no undo. A summary already sent to the CRM stays in the CRM.";
+  const report = (r: { ok: boolean; error?: string; deleted?: number[]; refused_live?: number[] }) => {
+    if (!r.ok) { toast(r.error ?? "not deleted", "error"); return; }
+    const n = r.deleted?.length ?? 0;
+    toast(`${n} call${n === 1 ? "" : "s"} deleted${r.refused_live?.length ? ` · ${r.refused_live.length} still live, kept` : ""}`, "success");
+    setPicked(new Set()); setOpen(null); load();
+  };
+  const removePicked = async () => {
+    if (!picked.size || !(await confirm({ title: `Delete ${picked.size} call${picked.size === 1 ? "" : "s"}?`, body: NO_UNDO,
+      confirmLabel: "Delete", danger: true }))) return;
+    report(await deleteCalls([...picked]));
+  };
+  const removeTests = async () => {
+    if (!(await confirm({ title: "Delete every test call?", body: `All test calls (browser tests, test numbers, campaign tests). ${NO_UNDO}`,
+      confirmLabel: "Delete test calls", danger: true }))) return;
+    report(await deleteTestCalls());
+  };
+  const removeOne = async (id: number) => {
+    if (!(await confirm({ title: `Delete call #${id}?`, body: NO_UNDO, confirmLabel: "Delete", danger: true }))) return;
+    const r = await deleteCall(id);
+    report({ ...r, deleted: r.ok ? [id] : [] });
+  };
+  const train = async (id: number) => {
+    const r = await callToTraining(id);
+    toast(r.ok ? "added to Call training: the agent learns from it (and it shows in the Knowledge base)" : r.error ?? "failed",
+      r.ok ? "success" : "error");
+  };
 
   const exportCsv = async () => {
     setBusy(true);
@@ -151,9 +187,18 @@ export function Cdr() {
             Try a longer period, or clear the search and filters.</EmptyState></div>
         ) : (
           <div className="card">
+            <div className="row wrap mb-2" style={{ gap: 8, alignItems: "center" }}>
+              <Button variant="danger" size="sm" icon={Trash2} disabled={!picked.size} onClick={removePicked}>
+                Delete selected{picked.size ? ` (${picked.size})` : ""}</Button>
+              <Button size="sm" icon={Trash2} onClick={removeTests}>Delete all test calls</Button>
+              {picked.size > 0 && <button type="button" className="linkx small" onClick={() => setPicked(new Set())}>clear selection</button>}
+            </div>
             <div className="table-scroll">
               <table className="data-table">
                 <thead><tr>
+                  <th><input type="checkbox" aria-label="Select every call on this page"
+                    checked={data.rows.length > 0 && data.rows.every((c) => picked.has(c.id))}
+                    onChange={(e) => setPicked(e.target.checked ? new Set(data.rows.filter((c) => c.status !== "active").map((c) => c.id)) : new Set())} /></th>
                   <th aria-label="Direction" /><th>When</th><th>Number</th><th>Name</th><th>Job</th><th>Line</th>
                   <th>Duration</th><th>Outcome</th><th>Ended by</th><th>Est. cost</th>
                 </tr></thead>
@@ -161,6 +206,9 @@ export function Cdr() {
                   {data.rows.map((c) => (
                     <Fragment key={c.id}>
                       <tr className="clickable" onClick={() => setOpen(open === c.id ? null : c.id)}>
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <input type="checkbox" aria-label={`Select call ${c.id}`} checked={picked.has(c.id)}
+                            disabled={c.status === "active"} onChange={() => toggle(c.id)} /></td>
                         <td>
                           <button type="button" className="linkish" aria-expanded={open === c.id}
                             aria-label={`${open === c.id ? "Hide" : "Show"} call ${c.id}`}
@@ -194,7 +242,15 @@ export function Cdr() {
                         <td data-label="Est. cost" className="dim">${(c.cost ?? 0).toFixed(3)}</td>
                       </tr>
                       {open === c.id && (
-                        <tr><td colSpan={10}><CallDetail call={c} turns={turns} toast={toast} reload={load} /></td></tr>
+                        <tr><td colSpan={11}>
+                          <CallDetail call={c} turns={turns} toast={toast} reload={load} />
+                          <div className="row wrap mt-2" style={{ gap: 8 }}>
+                            <Button size="sm" icon={GraduationCap} disabled={!turns.length || c.status === "active"}
+                              title="The agent learns from this call: its transcript goes to Call training and the Knowledge base"
+                              onClick={() => train(c.id)}>Add to training</Button>
+                            <Button size="sm" variant="danger" icon={Trash2} disabled={c.status === "active"} onClick={() => removeOne(c.id)}>
+                              Delete this call</Button>
+                          </div></td></tr>
                       )}
                     </Fragment>
                   ))}

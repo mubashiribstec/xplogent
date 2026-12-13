@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { FlaskConical, ListChecks, Megaphone, PhoneCall, Plus, ShieldCheck } from "lucide-react";
+import { FlaskConical, ListChecks, Megaphone, PhoneCall, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
 import {
-  Campaign, CampaignItem, CrmSale, coldSignoff, createCampaign, crmQueue, crmSales, enableCampaign, getCampaign,
+  Campaign, CampaignItem, type CampaignUpload, CrmSale, type QaPair, clearCampaignItems, coldSignoff, createCampaign,
+  crmQueue, crmSales, deleteCampaignItem, deleteCampaignUpload, enableCampaign, getCampaign, getCampaignUploads,
   getCampaigns, getFullConfig, patchConfig, putSecrets, refillCampaign, stopAllCampaigns, testCampaignCall,
   updateCampaign, type UploadResult, uploadCampaignList,
 } from "../api";
 import { CardBoundary } from "../components/CardBoundary";
+import { QaEditor } from "../components/QaEditor";
 import { useToast } from "../components/Toast";
 import { useSubRoute } from "../lib/router";
 import { Badge, Button, Card, EmptyState, PageHeader, Tabs } from "../ui";
@@ -100,7 +102,7 @@ export function Campaigns() {
             </CardBoundary>)))}
         {sub === "new" && <CardBoundary name="New campaign"><NewCampaign onMade={() => { load(); setSub("list"); }} toast={toast} /></CardBoundary>}
         {sub === "test" && <CardBoundary name="Test a campaign">
-          <TestCampaign campaigns={data.campaigns} initial={testId} toast={toast} /></CardBoundary>}
+          <TestCampaign campaigns={data.campaigns} initial={testId} toast={toast} onChange={load} /></CardBoundary>}
         {sub === "tps" && <CardBoundary name="TPS screening"><TpsCard toast={toast} /></CardBoundary>}
       </div>
     </div>
@@ -252,6 +254,7 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<CampaignItem[] | null>(null);
   const [signer, setSigner] = useState("");
+  const [who, setWho] = useState("");
   const loadItems = () => getCampaign(c.id).then((r) => setItems(r.items)).catch(() => {});
   useEffect(() => { if (open) loadItems(); }, [open, c.counts]);
   const save = async (body: Record<string, any>) => {
@@ -307,6 +310,20 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
           {c.opening_preview && <p className="small mt-2"><span className="dim">The first thing they hear (for "Sarah Khan", now):</span>{" "}
             <i>"{c.opening_preview}"</i></p>}
         </section>)}
+
+      {!upload && (
+        <section className="mt-3">
+          <h4 className="mb-0">Opening line</h4>
+          <OpeningField c={c} save={save} />
+        </section>)}
+
+      <section className="mt-3">
+        <h4 className="mb-0">Questions and answers</h4>
+        <p className="dim xsmall mt-0">What people often ask on this campaign's calls, with the answer to give. Added to the
+          Common questions (Knowledge page); these come first.</p>
+        <QaEditor value={c.faq ?? []} onSave={(rows) => saveFaq(c.id, rows, toast, onChange)}
+          emptyHint="None yet for this campaign." />
+      </section>
 
       {upload && (
         <section className="mt-3">
@@ -371,9 +388,20 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
         }}>Refill now</button>}
       </div>
       {open && items && (
+        <div className="row wrap mt-2" style={{ gap: 8, alignItems: "center" }}>
+          <input placeholder="find a name or number…" value={who} onChange={(e) => setWho(e.target.value)} style={{ maxWidth: 260 }} />
+          <span className="dim small">{items.length} on the list{items.length >= 200 ? " (the latest 200 shown)" : ""}</span>
+          {items.length > 0 && <Button variant="danger" icon={Trash2} onClick={async () => {
+            if (!(await confirm({ title: `Clear the list of "${c.name}"?`, body: "Everyone on it is removed, and the upload history with them. Anyone being called right now stays. Call records are kept (delete those in the CDR Report). There is no undo.", confirmLabel: "Clear list", danger: true }))) return;
+            const r = await clearCampaignItems(c.id);
+            toast(r.ok ? `${r.removed} removed${r.kept_live ? ` · ${r.kept_live} in a call kept` : ""}` : r.error ?? "failed", r.ok ? "success" : "error");
+            loadItems(); onChange();
+          }}>Clear list</Button>}
+        </div>)}
+      {open && items && (
         <div className="table-scroll"><table className="data-table mt-2">
-          <thead><tr><th>Person</th><th>Number</th>{!upload && <th>Miles</th>}<th>Status</th><th>Tries</th><th>Result</th><th>Next try</th><th>Call</th></tr></thead>
-          <tbody>{items.map((it) => (
+          <thead><tr><th>Person</th><th>Number</th>{!upload && <th>Miles</th>}<th>Status</th><th>Tries</th><th>Result</th><th>Next try</th><th>Call</th><th /></tr></thead>
+          <tbody>{items.filter((it) => !who.trim() || `${it.name} ${it.phone}`.toLowerCase().includes(who.trim().toLowerCase())).map((it) => (
             <tr key={it.id}>
               <td data-label="Person">{it.name || (it.applicant_id ? `#${it.applicant_id}` : "—")}</td>
               <td data-label="Number" className="mono">{it.phone}</td>
@@ -382,6 +410,13 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
               <td data-label="Tries">{it.attempts}</td><td data-label="Result">{OUTCOME[it.last_outcome] ?? it.last_outcome}</td>
               <td data-label="Next try">{it.state === "retry_wait" ? when(it.next_at) : ""}</td>
               <td data-label="Call">{it.last_call_id ? <span className="mono dim">#{it.last_call_id}</span> : ""}</td>
+              <td><button className="x" aria-label={`Remove ${it.name || it.phone}`} title="Remove from the list"
+                disabled={it.state === "dialling" || it.state === "in_call"} onClick={async () => {
+                  if (!(await confirm({ title: `Remove ${it.name || it.phone} from the list?`, body: "They won't be called by this campaign (unless uploaded again). Call records are kept.", confirmLabel: "Remove", danger: true }))) return;
+                  const r = await deleteCampaignItem(c.id, it.id);
+                  toast(r.ok ? "removed" : r.error ?? "failed", r.ok ? "success" : "error");
+                  loadItems(); onChange();
+                }}><Trash2 size={14} /></button></td>
             </tr>))}</tbody>
         </table></div>)}
     </Card>
@@ -390,7 +425,9 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
 
 /** Try a campaign before it rings anyone: in the browser (you answer as the person), or on your
  *  own test phone. Tests use no dial lock, aren't counted and never change the list. */
-function TestCampaign({ campaigns, initial, toast }: { campaigns: Campaign[]; initial: number | null; toast: Toaster }) {
+function TestCampaign({ campaigns, initial, toast, onChange }: {
+  campaigns: Campaign[]; initial: number | null; toast: Toaster; onChange: () => void;
+}) {
   const [id, setId] = useState<number | null>(initial ?? campaigns[0]?.id ?? null);
   const [person, setPerson] = useState("Sarah Khan");
   const [number, setNumber] = useState("");
@@ -409,9 +446,19 @@ function TestCampaign({ campaigns, initial, toast }: { campaigns: Campaign[]; in
           <label className="bud"><span className="lbl-sm">You play (the person on the list)</span>
             <input value={person} onChange={(e) => setPerson(e.target.value)} style={{ width: 200 }} /></label>
         </div>
-        {c?.opening_preview && <p className="small mt-2"><span className="dim">Opening line:</span> <i>"{c.opening_preview}"</i></p>}
-        {c?.source === "upload" && !c.script && <p className="warn small">This campaign has no script yet: add one (or the example) on its card.</p>}
       </Card>
+      {c && <Card title="What the agent says" description="Change the opening line, script and answers here and test again straight away: the next test (and every real call) uses them.">
+        {c.source === "upload" ? (
+          <ScriptFields key={`${c.id}:${c.opening}:${(c.script ?? "").length}`} commit opening={c.opening || EXAMPLE_OPENING}
+            script={c.script ?? ""}
+            onOpening={(v) => v.trim() !== (c.opening ?? "") && saveCampaign(c.id, { opening: v.trim() }, toast, onChange)}
+            onScript={(v) => v.trim() !== (c.script ?? "") && saveCampaign(c.id, { script: v.trim() }, toast, onChange)} />
+        ) : <OpeningField key={`${c.id}:${c.opening}`} c={c} save={(b) => saveCampaign(c.id, b, toast, onChange)} />}
+        {c.opening_preview && <p className="small mt-2"><span className="dim">The first thing they hear:</span> <i>"{c.opening_preview}"</i></p>}
+        {c.source === "upload" && !c.script && <p className="warn small">No script yet: write one above, or use the example on the campaign's card.</p>}
+        <h4 className="mt-3 mb-0">Questions and answers</h4>
+        <QaEditor value={c.faq ?? []} onSave={(rows) => saveFaq(c.id, rows, toast, onChange)} emptyHint="None yet for this campaign." />
+      </Card>}
       {c && <TestCall key={c.id} campaign={{ id: c.id, person: person.trim() || "Sarah Khan" }} />}
       {c && (
         <Card title="Call my phone with this campaign"
@@ -437,12 +484,16 @@ function UploadBox({ c, onChange, toast }: { c: Campaign; onChange: () => void; 
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<UploadResult | null>(null);
+  const [again, setAgain] = useState(false);
+  const [sent, setSent] = useState(0);
   const send = async (file: File) => {
     setBusy(true);
     try {
-      const r = await uploadCampaignList(c.id, file);
+      const r = await uploadCampaignList(c.id, file, again);
       setRes(r);
-      if (r.ok) { toast(`${r.added} added`, "success"); onChange(); } else toast(r.error ?? "upload failed", "error");
+      setSent((n) => n + 1);
+      if (r.ok) { toast(`${r.added} added${r.requeued ? `, ${r.requeued} to call again` : ""}`, "success"); onChange(); }
+      else toast(r.error ?? "upload failed", "error");
     } finally {
       setBusy(false);
       if (input.current) input.current.value = "";
@@ -456,11 +507,18 @@ function UploadBox({ c, onChange, toast }: { c: Campaign; onChange: () => void; 
         <span className="dim small">Columns <b>Name</b> and <b>Phone</b> (or Number); other columns are kept as notes.
           UK numbers like 07700 900123 are fine. Up to 10,000 rows, 5 MB.</span>
       </div>
+      <label className="row mt-2" style={{ gap: 6, alignItems: "center" }}>
+        <input type="checkbox" checked={again} onChange={(e) => setAgain(e.target.checked)} />
+        <span className="small">Call numbers already on this list again <span className="dim">(they start fresh; never a
+          do-not-call number). Handy for testing with your own extension.</span></span></label>
       {busy && <p className="dim small">Reading the file…</p>}
       {res && (res.ok ? (
         <div className="small mt-2">
           <span className="ok">{res.added} added</span>
-          {!!res.duplicates_skipped && <span className="dim"> · {res.duplicates_skipped} duplicate(s) skipped</span>}
+          {!!res.requeued && <span className="ok"> · {res.requeued} to be called again</span>}
+          {!!res.duplicates_skipped && <span className="dim"> · {res.duplicates_skipped} already on the list, skipped
+            {again ? "" : " (tick “Call numbers already on this list again” to call them again)"}</span>}
+          {!!res.dnc_skipped && <span className="warn"> · {res.dnc_skipped} on the do-not-call list, not called</span>}
           {!!res.invalid_total && <span className="warn"> · {res.invalid_total} row(s) with a bad number</span>}
           {!!res.invalid?.length && (
             <details className="mt-2"><summary>Rows not added</summary>
@@ -468,6 +526,7 @@ function UploadBox({ c, onChange, toast }: { c: Campaign; onChange: () => void; 
               {res.invalid_total! > res.invalid.length && <p className="dim xsmall">…and {res.invalid_total! - res.invalid.length} more.</p>}
             </details>)}
         </div>) : <p className="warn small mt-2">{res.error}</p>)}
+      <UploadHistory c={c} refresh={sent} onChange={onChange} toast={toast} />
     </div>
   );
 }
@@ -520,3 +579,64 @@ export function TpsCard({ toast }: { toast: Toaster }) {
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+async function saveCampaign(id: number, body: Record<string, any>, toast: Toaster, onChange: () => void): Promise<boolean> {
+  const r = await updateCampaign(id, body);
+  if (!r.ok) { toast(r.error ?? "could not save", "error"); return false; }
+  toast("saved: the next call uses it", "success");
+  onChange();
+  return true;
+}
+
+const saveFaq = (id: number, faq: QaPair[], toast: Toaster, onChange: () => void) => saveCampaign(id, { faq }, toast, onChange);
+
+/** A CRM campaign's own first line (blank: the identity line from Calls → Setup). */
+function OpeningField({ c, save }: { c: Campaign; save: (body: Record<string, any>) => unknown }) {
+  const [text, setText] = useState(c.opening ?? "");
+  const [agent, setAgent] = useState(c.agent_name ?? "");
+  const changed = text.trim() !== (c.opening ?? "") || agent.trim() !== (c.agent_name ?? "");
+  return (
+    <div className="mt-2">
+      <div className="row wrap" style={{ gap: 10, alignItems: "flex-end" }}>
+        <label className="bud" style={{ flex: "3 1 320px" }}><span className="lbl-sm">Opening line (blank: the identity line from Calls → Setup)</span>
+          <input value={text} maxLength={300} placeholder={EXAMPLE_OPENING} onChange={(e) => setText(e.target.value)} /></label>
+        <label className="bud" style={{ flex: "1 1 140px" }}><span className="lbl-sm">Agent's name</span>
+          <input value={agent} maxLength={40} placeholder="Emma" onChange={(e) => setAgent(e.target.value)} /></label>
+        <Button icon={Save} disabled={!changed} onClick={() => save({ opening: text.trim(), agent_name: agent.trim() })}>Save</Button>
+      </div>
+      <p className="dim xsmall mt-0">{PLACEHOLDERS}. The AI disclosure is added if the line doesn't say it.</p>
+    </div>
+  );
+}
+
+/** Everything uploaded to a campaign: when, what it added, and a way to take it back out. */
+function UploadHistory({ c, refresh, onChange, toast }: { c: Campaign; refresh: number; onChange: () => void; toast: Toaster }) {
+  const confirm = useConfirm();
+  const [rows, setRows] = useState<CampaignUpload[] | null>(null);
+  const load = () => getCampaignUploads(c.id).then((r) => setRows(r.uploads ?? [])).catch(() => setRows([]));
+  useEffect(() => { load(); }, [c.id, refresh, c.counts]);
+  if (!rows || rows.length === 0) return null;
+  return (
+    <details className="mt-2" open={rows.length <= 3}>
+      <summary><b>Uploads ({rows.length})</b></summary>
+      <div className="table-scroll"><table className="data-table mt-2">
+        <thead><tr><th>File</th><th>When</th><th>Added</th><th>Called again</th><th>Skipped</th><th>Bad rows</th><th>Still on the list</th><th /></tr></thead>
+        <tbody>{rows.map((u) => (
+          <tr key={u.id}>
+            <td data-label="File">{u.filename}</td>
+            <td data-label="When">{new Date(u.created_at * 1000).toLocaleString()}</td>
+            <td data-label="Added">{u.added}</td><td data-label="Called again">{u.requeued}</td>
+            <td data-label="Skipped">{u.duplicates}</td><td data-label="Bad rows">{u.invalid}</td>
+            <td data-label="Still on the list">{u.on_list}</td>
+            <td><button className="x" aria-label={`Delete upload ${u.filename}`} title="Delete this upload and its people" onClick={async () => {
+              if (!(await confirm({ title: `Delete the upload "${u.filename}"?`, body: `The ${u.on_list} people it put on the list are removed (anyone being called right now stays). Call records are kept. There is no undo.`, confirmLabel: "Delete upload", danger: true }))) return;
+              const r = await deleteCampaignUpload(c.id, u.id);
+              toast(r.ok ? `${r.removed} removed${r.kept_live ? ` · ${r.kept_live} in a call kept` : ""}` : r.error ?? "failed", r.ok ? "success" : "error");
+              load(); onChange();
+            }}><Trash2 size={14} /></button></td>
+          </tr>))}</tbody>
+      </table></div>
+    </details>
+  );
+}
+

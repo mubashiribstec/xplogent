@@ -275,6 +275,16 @@ CREATE TABLE IF NOT EXISTS campaign_items (
     UNIQUE(campaign_id, applicant_id)
 );
 CREATE INDEX IF NOT EXISTS idx_items_due ON campaign_items(campaign_id, state, next_at);
+CREATE TABLE IF NOT EXISTS campaign_uploads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER,
+    filename TEXT DEFAULT '',
+    added INTEGER DEFAULT 0,
+    requeued INTEGER DEFAULT 0,
+    duplicates INTEGER DEFAULT 0,
+    invalid INTEGER DEFAULT 0,
+    created_at REAL
+);
 """
 
 
@@ -294,7 +304,9 @@ _MIGRATIONS = [
     ("campaigns", "transfer_to", "TEXT DEFAULT ''"),   # who an interested person is put through to
     ("campaigns", "agent_name", "TEXT DEFAULT ''"),    # what [Your Name] becomes in the script
     ("campaigns", "opening", "TEXT DEFAULT ''"),       # the first line ("Good {time_of_day}, may I speak with…")
-    ("campaigns", "max_sentences", "INTEGER DEFAULT 0"),   # 0 = no cap (short replies, follow the script)
+    ("campaigns", "max_sentences", "INTEGER DEFAULT 0"),
+    ("campaigns", "faq", "TEXT DEFAULT '[]'"),          # the campaign's own questions and answers
+    ("campaign_items", "upload_id", "INTEGER"),         # which upload added it (campaign_uploads)   # 0 = no cap (short replies, follow the script)
     ("scheduled_callbacks", "who", "TEXT DEFAULT 'ai'"),   # ai (dialled for us) | recruiter (a person dials)
     ("scheduled_callbacks", "name", "TEXT DEFAULT ''"),
     ("scheduled_callbacks", "due_at", "REAL"),            # the agreed time, kept while a retry waits
@@ -845,7 +857,10 @@ class Store:
 
     def list_documents(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self._query(
-            "SELECT id, source, title, chunks, created_at FROM documents ORDER BY id DESC")]
+            "SELECT d.id, d.source, d.title, d.chunks, d.created_at, "
+            "(SELECT COALESCE(SUM(LENGTH(c.content)), 0) FROM doc_chunks c WHERE c.doc_id=d.id) AS size, "
+            "(SELECT SUBSTR(c.content, 1, 160) FROM doc_chunks c WHERE c.doc_id=d.id ORDER BY c.ord, c.id LIMIT 1) "
+            "AS preview FROM documents d ORDER BY d.id DESC")]
 
     def all_chunks(self) -> list[dict[str, Any]]:
         rows = self._query("SELECT id, doc_id, content, embedding FROM doc_chunks")
@@ -882,6 +897,27 @@ class Store:
         if not rows:
             return ""
         return rows[0]["title"] or rows[0]["source"] or f"doc {doc_id}"
+
+    def get_document(self, doc_id: int) -> dict[str, Any] | None:
+        """A document with its chunks in order (and their text joined)."""
+        rows = self._query("SELECT id, source, title, hash, chunks, created_at FROM documents WHERE id=?", (doc_id,))
+        if not rows:
+            return None
+        d = dict(rows[0])
+        d["pieces"] = [r["content"] for r in self._query(
+            "SELECT content FROM doc_chunks WHERE doc_id=? ORDER BY ord, id", (doc_id,))]
+        return d
+
+    def replace_document(self, doc_id: int, title: str, digest: str,
+                         pieces: list[str], vectors: list[list[float]]) -> None:
+        """New text for a document (an edit): its chunks are replaced and re-indexed."""
+        self._write("DELETE FROM doc_chunks WHERE doc_id=?", (doc_id,))
+        if self._fts:
+            self._write("DELETE FROM doc_chunks_fts WHERE doc_id=?", (doc_id,))
+        self._write("UPDATE documents SET title=?, hash=?, chunks=0 WHERE id=?", (title, digest, doc_id))
+        for i, piece in enumerate(pieces):
+            self.add_chunk(doc_id, i, piece, vectors[i] if i < len(vectors) else [])
+        self._bump_chunks()
 
     def delete_document(self, doc_id: int) -> None:
         self._write("DELETE FROM doc_chunks WHERE doc_id=?", (doc_id,))
@@ -1137,19 +1173,20 @@ class Store:
                     (phone, int(tps), int(ctps), time.time()))
 
     # -- campaigns (voip/dialler.py) -----------------------------------------------------
-    _CAMPAIGN_JSON = ("sale", "retry_policy", "cold_signoff")
+    _CAMPAIGN_JSON = ("sale", "retry_policy", "cold_signoff", "faq")
     _CAMPAIGN_FIELDS = ("name", "sale_id", "sale", "template", "line", "enabled", "max_concurrent",
                         "calls_per_min", "radius_km", "retry_policy", "daily_cost_cap", "per_call_cost_cap",
                         "max_call_seconds", "consent_basis", "cold_signoff", "paused_reason",
-                        "source", "script", "transfer_to", "agent_name", "opening", "max_sentences")
+                        "source", "script", "transfer_to", "agent_name", "opening", "max_sentences", "faq")
 
     def _campaign_row(self, row: Any) -> dict[str, Any]:
         d = dict(row)
         for key in self._CAMPAIGN_JSON:
+            empty = "[]" if key == "faq" else "{}"
             try:
-                d[key] = json.loads(d.get(key) or "{}")
+                d[key] = json.loads(d.get(key) or empty)
             except ValueError:
-                d[key] = {}
+                d[key] = json.loads(empty)
         d["enabled"] = bool(d.get("enabled"))
         return d
 
@@ -1180,12 +1217,12 @@ class Store:
         """Queue candidates (an applicant already in the campaign is ignored)."""
         now = time.time()
         rows = [(campaign_id, it["applicant_id"], it["phone"], it.get("name", ""),
-                 json.dumps(it.get("brief") or {}, default=str), now, now) for it in items]
+                 json.dumps(it.get("brief") or {}, default=str), it.get("upload_id"), now, now) for it in items]
         with self._lock:                                  # one transaction, not one commit per row
             before = self.conn.total_changes
             self.conn.executemany(
-                "INSERT OR IGNORE INTO campaign_items (campaign_id, applicant_id, phone, name, brief, state, "
-                "next_at, created_at, updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)", rows)
+                "INSERT OR IGNORE INTO campaign_items (campaign_id, applicant_id, phone, name, brief, upload_id, "
+                "state, next_at, created_at, updated_at) VALUES (?,?,?,?,?,?,'queued',0,?,?)", rows)
             self.conn.commit()
             return self.conn.total_changes - before
 
@@ -1221,6 +1258,72 @@ class Store:
                            "AND json_extract(CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, "
                            "'$.campaign_item_id') IS NOT NULL", (since, phone))
         return int(rows[0][0])
+
+    # -- uploads and list entries -------------------------------------------------------
+    LIVE_ITEM_STATES = ("dialling", "in_call")
+
+    def add_upload(self, campaign_id: int, filename: str) -> int:
+        cur = self._write("INSERT INTO campaign_uploads (campaign_id, filename, created_at) VALUES (?,?,?)",
+                          (campaign_id, filename[:200], time.time()))
+        return int(cur.lastrowid)
+
+    def finish_upload(self, upload_id: int, added: int, requeued: int, duplicates: int, invalid: int) -> None:
+        self._write("UPDATE campaign_uploads SET added=?, requeued=?, duplicates=?, invalid=? WHERE id=?",
+                    (added, requeued, duplicates, invalid, upload_id))
+
+    def list_uploads(self, campaign_id: int) -> list[dict[str, Any]]:
+        rows = self._query(
+            "SELECT u.*, (SELECT COUNT(*) FROM campaign_items i WHERE i.upload_id=u.id) AS on_list "
+            "FROM campaign_uploads u WHERE u.campaign_id=? ORDER BY u.id DESC", (campaign_id,))
+        return [dict(r) for r in rows]
+
+    def delete_upload(self, campaign_id: int, upload_id: int) -> dict[str, int]:
+        """Remove an upload and the list entries it added (an entry in a call right now stays)."""
+        with self._lock:
+            kept = self.conn.execute(
+                f"SELECT COUNT(*) FROM campaign_items WHERE campaign_id=? AND upload_id=? AND state IN "
+                f"({','.join('?' * len(self.LIVE_ITEM_STATES))})",
+                (campaign_id, upload_id, *self.LIVE_ITEM_STATES)).fetchone()[0]
+            cur = self.conn.execute(
+                f"DELETE FROM campaign_items WHERE campaign_id=? AND upload_id=? AND state NOT IN "
+                f"({','.join('?' * len(self.LIVE_ITEM_STATES))})",
+                (campaign_id, upload_id, *self.LIVE_ITEM_STATES))
+            removed = cur.rowcount
+            self.conn.execute("DELETE FROM campaign_uploads WHERE id=? AND campaign_id=?", (upload_id, campaign_id))
+            self.conn.commit()
+        return {"removed": removed, "kept_live": int(kept)}
+
+    def delete_item(self, campaign_id: int, item_id: int) -> str:
+        """"" when removed, else why not."""
+        item = self.get_item(item_id)
+        if item is None or int(item["campaign_id"]) != int(campaign_id):
+            return "no such entry on this campaign"
+        if item["state"] in self.LIVE_ITEM_STATES:
+            return "this person is being called right now: try again when the call ends"
+        self._write("DELETE FROM campaign_items WHERE id=?", (item_id,))
+        return ""
+
+    def clear_items(self, campaign_id: int) -> dict[str, int]:
+        """Empty a campaign's list (entries in a call right now stay) and its upload history."""
+        with self._lock:
+            ph = ",".join("?" * len(self.LIVE_ITEM_STATES))
+            kept = self.conn.execute(f"SELECT COUNT(*) FROM campaign_items WHERE campaign_id=? AND state IN ({ph})",
+                                     (campaign_id, *self.LIVE_ITEM_STATES)).fetchone()[0]
+            removed = self.conn.execute(f"DELETE FROM campaign_items WHERE campaign_id=? AND state NOT IN ({ph})",
+                                        (campaign_id, *self.LIVE_ITEM_STATES)).rowcount
+            self.conn.execute("DELETE FROM campaign_uploads WHERE campaign_id=?", (campaign_id,))
+            self.conn.commit()
+        return {"removed": removed, "kept_live": int(kept)}
+
+    def items_by_phone(self, campaign_id: int) -> dict[str, dict[str, Any]]:
+        rows = self._query("SELECT * FROM campaign_items WHERE campaign_id=?", (campaign_id,))
+        return {str(r["phone"]): self._item_row(r) for r in rows}
+
+    def requeue_item(self, item_id: int, name: str, brief: dict[str, Any], upload_id: int | None) -> None:
+        """Put an entry back in the queue as new (an owner's "call again" upload)."""
+        self._write("UPDATE campaign_items SET state='queued', attempts=0, next_at=0, skip_reason='', "
+                    "last_outcome='', name=?, brief=?, upload_id=COALESCE(?, upload_id), updated_at=? WHERE id=?",
+                    (name, json.dumps(brief, default=str), upload_id, time.time(), item_id))
 
     def get_item(self, item_id: int) -> dict[str, Any] | None:
         rows = self._query("SELECT * FROM campaign_items WHERE id=?", (item_id,))
@@ -1436,6 +1539,24 @@ class Store:
         if debug is not None:
             self.save_call_debug(call_id, debug)
         return call_id
+
+    def delete_calls(self, ids: list[int]) -> list[dict[str, Any]]:
+        """Delete call records: the row, transcript, diagnostics and campaign links. Returns the
+        deleted rows (id, recording path) so the caller can remove recording files."""
+        gone: list[dict[str, Any]] = []
+        for call_id in {int(i) for i in ids}:
+            rows = self._query("SELECT id, recording FROM calls WHERE id=?", (call_id,))
+            if not rows:
+                continue
+            self._write("DELETE FROM call_turns WHERE call_id=?", (call_id,))
+            self._write("DELETE FROM call_debug WHERE call_id=?", (call_id,))
+            self._write("UPDATE campaign_items SET last_call_id=NULL WHERE last_call_id=?", (call_id,))
+            self._write("DELETE FROM calls WHERE id=?", (call_id,))
+            gone.append({"id": call_id, "recording": str(rows[0]["recording"] or "")})
+        return gone
+
+    def test_call_ids(self) -> list[int]:
+        return [int(r[0]) for r in self._query("SELECT id FROM calls WHERE test=1")]
 
     def clear_demo_calls(self) -> int:
         """Remove every demo call and its transcript and diagnostics; real calls are untouched."""

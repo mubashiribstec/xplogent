@@ -456,7 +456,7 @@ async def build_playbook(cfg: Config, provider, *, job: PlaybookJob | None = Non
     v = cfg.voip or {}
     company = str(v.get("company") or "the company")
     with Store(cfg.db_path) as store:
-        calls = store.training_transcripts(("recording",))
+        calls = store.training_transcripts(("recording", "call"))    # uploaded recordings + chosen calls
         qa = store.training_transcripts(("qa",))
     if not calls and not qa:
         raise ValueError("upload and process some call recordings or a Q&A sheet first")

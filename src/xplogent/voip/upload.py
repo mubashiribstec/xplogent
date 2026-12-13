@@ -199,12 +199,16 @@ def is_extension(phone: str) -> bool:
     return bool(re.fullmatch(r"[0-9*#]{2,6}", phone or ""))
 
 
-def queue_contacts(store: Any, campaign_id: int, parsed: dict[str, Any], line: str = "extension") -> dict[str, Any]:
-    """Add parsed contacts to an upload campaign: numbers already in it are skipped. A short
-    extension number is only kept for a campaign on the PBX extension line: through a trunk
-    it would dial a public short code (118118, 1471…)."""
-    existing = store.campaign_phones(campaign_id)
-    items, dup = [], int(parsed.get("duplicates_in_file") or 0)
+def queue_contacts(store: Any, campaign_id: int, parsed: dict[str, Any], line: str = "extension", *,
+                   requeue: bool = False, filename: str = "") -> dict[str, Any]:
+    """Add parsed contacts to an upload campaign. A number already on the list is skipped, or,
+    with ``requeue`` (the owner's "call again"), put back in the queue as new; never one on the
+    do-not-call list, nor one being called right now. A short extension number is only kept for
+    a campaign on the PBX extension line: through a trunk it would dial a public short code
+    (118118, 1471…). Each upload is recorded (Uploads, on the campaign card)."""
+    upload_id = store.add_upload(campaign_id, filename or "upload")
+    existing = store.items_by_phone(campaign_id)
+    items, dup, requeued, dnc = [], int(parsed.get("duplicates_in_file") or 0), 0, 0
     invalid, invalid_total = list(parsed["invalid"]), int(parsed["invalid_total"])
     for r in parsed["rows"]:
         if line != "extension" and is_extension(r["phone"]):
@@ -213,15 +217,23 @@ def queue_contacts(store: Any, campaign_id: int, parsed: dict[str, Any], line: s
                 invalid.append({"row": r["row"], "reason": f"a short extension number ({r['phone']}): "
                                 "only for a campaign on the PBX extension line"})
             continue
-        if r["phone"] in existing:
-            dup += 1
-            continue
-        existing.add(r["phone"])
         first = r["name"].split()[0] if r["name"] else ""
-        items.append({"applicant_id": None, "phone": r["phone"], "name": r["name"],
-                      "brief": {"source": "upload", "no_crm": True,
-                                "candidate": {"name": r["name"], "first_name": first},
-                                "extra": r["extra"]}})
+        brief = {"source": "upload", "no_crm": True, "candidate": {"name": r["name"], "first_name": first},
+                 "extra": r["extra"]}
+        old = existing.get(r["phone"])
+        if old is not None:
+            if requeue and old["state"] not in store.LIVE_ITEM_STATES and not store.is_dnc(r["phone"]):
+                store.requeue_item(old["id"], r["name"] or old.get("name") or "", brief, upload_id)
+                requeued += 1
+            elif requeue and store.is_dnc(r["phone"]):
+                dnc += 1
+            else:
+                dup += 1
+            continue
+        existing[r["phone"]] = {"state": "queued"}
+        items.append({"applicant_id": None, "phone": r["phone"], "name": r["name"], "brief": brief,
+                      "upload_id": upload_id})
     added = store.add_campaign_items(campaign_id, items)
-    return {"ok": True, "added": added, "duplicates_skipped": dup, "invalid": invalid,
-            "invalid_total": invalid_total}
+    store.finish_upload(upload_id, added, requeued, dup + dnc, invalid_total)
+    return {"ok": True, "added": added, "requeued": requeued, "duplicates_skipped": dup,
+            "dnc_skipped": dnc, "invalid": invalid, "invalid_total": invalid_total, "upload_id": upload_id}

@@ -303,6 +303,31 @@ How each call uses it, in every mode:
     loaded then, within 1.5 seconds. The model is also told to call `search_knowledge` before
     answering any question of fact.
 
+### Seeing and editing what the agent knows (Knowledge page)
+
+- **Documents:**
+  - The list shows every document in the knowledge base: its title, where it came from (typed,
+    uploaded, a server file, Call training), its size and the date.
+  - Click one to read its full text, edit it and **Save and re-index**. The next call uses the
+    new text.
+  - **Delete** removes it. **New document** adds typed text. **Upload files** adds .txt, .md or
+    .pdf files, or a .csv of `question,answer` rows (one answer each).
+  - Text containing an API key, token or password is refused, as on every other path in.
+  - A Call training item links to its document ("view / edit"). Editing it changes what the
+    agent knows, and the original upload stays in Call training.
+- **Common questions:** questions people ask on many calls, with the answer to give
+  (`voip.common_qa`, at most 50).
+  - Every call has them in its prompt as "APPROVED ANSWERS", in all three modes.
+  - The agent answers in that sense, briefly, in its own words.
+  - Each campaign can add its own list on its card or on the Test tab. A campaign's answers come
+    first and override a common answer to the same question.
+- **Add a call to training:** in the CDR Report, open a call and press **Add to training**. Its
+  transcript becomes training material: it is searched during calls, and read when the playbook
+  is built from calls.
+
+The API's own Swagger page is at `/api-docs`. It used to be at `/docs`, where it hid the
+knowledge-base list.
+
 ## Incoming calls: what the agent knows, and interruptions
 
 **Who is calling.** While the phone rings, Xplogent asks the CRM about the number (at most
@@ -370,6 +395,25 @@ Then upload the file on the campaign's card and switch the campaign on.
 - **Refused:** emergency numbers and anything else.
 - **The result:** shows how many were added, how many duplicates were skipped (in the file, or
   already in the campaign), and the rows with a bad number (row number and reason).
+- **Call again:** tick **Call numbers already on this list again** before uploading. A number
+  already on the list then starts fresh (queued, no tries used) instead of being skipped. A
+  number on the do-not-call list, or one being called right now, is never re-queued. This is
+  handy for testing with your own extension.
+- **Uploads and the list:**
+  - Every upload is kept on the card (file, when, added / called again / skipped / bad rows,
+    and how many are still on the list).
+  - **Delete** an upload to remove the people it added.
+  - **Show people** lists everyone, with a search; remove one person, or **Clear list**.
+  - Anyone being called right now always stays. Call records are kept: delete those in the CDR
+    Report.
+- **Questions and answers:** each campaign can have its own (see *Common questions* under
+  Training). They come first in that campaign's calls.
+- **Opening line:** editable on the card and on the **Test a campaign** tab, together with the
+  script and the campaign's answers. The next test uses them straight away.
+  - A CRM campaign can have its own opening line too. Left blank, it keeps the identity line
+    from Calls → Setup.
+  - `[Full Name]` works like `[Candidate Name]`.
+  - The AI disclosure is always put in.
 
 **The script.** Each campaign has an agent name, an opening line and a script. Write the script
 as you would for a person:
@@ -436,6 +480,14 @@ the CDR Report, and Calls.
 
 **CDR Report** in the Phone agent menu lists every call the AI made or answered, inbound and
 outbound. It comes from Xplogent's own database, so it works with or without the CRM.
+
+**Deleting calls:**
+- Tick calls and press **Delete selected**, press **Delete all test calls**, or open a call and
+  press **Delete this call**.
+- This deletes the call record, its transcript, its diagnostics and its recording file.
+- A call that is still going on is never deleted.
+- There is no undo, and a summary already sent to the CRM stays in the CRM.
+- Every delete is written to the audit log.
 
 - **Search:**
   - a number in any format ("07700 900123" finds "+447700900123");
