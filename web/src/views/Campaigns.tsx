@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { FlaskConical, ListChecks, Megaphone, PhoneCall, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { Copy, Download, FlaskConical, ListChecks, Megaphone, PhoneCall, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
 import {
-  Campaign, CampaignItem, type CampaignUpload, CrmSale, type QaPair, clearCampaignItems, coldSignoff, createCampaign,
-  crmQueue, crmSales, deleteCampaignItem, deleteCampaignUpload, enableCampaign, getCampaign, getCampaignUploads,
+  Campaign, CampaignItem, type CampaignUpload, CrmSale, type QaPair, clearCampaignItems, coldSignoff, copyCampaign, createCampaign,
+  crmQueue, crmSales, deleteCampaign, deleteCampaignItem, deleteCampaignUpload, downloadCdrCsv, enableCampaign, getCampaign, getCampaignUploads,
   getCampaigns, getFullConfig, patchConfig, putSecrets, refillCampaign, stopAllCampaigns, testCampaignCall,
   updateCampaign, type UploadResult, uploadCampaignList,
 } from "../api";
@@ -279,6 +279,17 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
           {c.sale?.salary ? ` · ${c.sale.salary}` : ""}</span></>}
       actions={<>
         <Button icon={FlaskConical} onClick={onTest}>Test</Button>
+        <Button icon={Copy} title="A new campaign with the same script, answers and settings" onClick={async () => {
+          const r = await copyCampaign(c.id);
+          toast(r.ok ? `"${r.campaign?.name}" created: switched off, with an empty list` : r.error ?? "could not copy", r.ok ? "success" : "error");
+          onChange();
+        }}>Copy</Button>
+        <Button icon={Trash2} disabled={c.enabled} title={c.enabled ? "Switch it off first" : "Delete this campaign"} onClick={async () => {
+          if (!(await confirm({ title: `Delete "${c.name}"?`, body: "The campaign, its script and its list are deleted. Its calls stay in the CDR Report, and anyone promised a call back goes on the callback list for a person. There is no undo.", confirmLabel: "Delete", danger: true }))) return;
+          const r = await deleteCampaign(c.id);
+          toast(r.ok ? `deleted${r.callbacks_moved ? ` · ${r.callbacks_moved} promised callback(s) moved to the callback list` : ""}` : r.error ?? "could not delete", r.ok ? "success" : "error");
+          onChange();
+        }}>Delete</Button>
         <Button variant={c.enabled ? "secondary" : "primary"} onClick={toggle}
           title={!c.enabled && c.enable_problem ? c.enable_problem : ""}>{c.enabled ? "Switch off" : "Switch on"}</Button>
       </>}>
@@ -287,6 +298,13 @@ function CampaignCard({ c, onChange, toast, onTest }: { c: Campaign; onChange: (
         {Object.keys(n).length === 0 && <span className="dim">{upload ? "No one yet: upload a list below."
           : "No candidates yet: switch it on, or Refill now."}</span>}
       </div>
+
+      {Object.keys(n).some((k) => k.startsWith("outcome:")) && (
+        <div className="row wrap mt-2" style={{ gap: 14, alignItems: "center" }}>
+          <Button size="sm" icon={Download} onClick={() => downloadCdrCsv({ campaign_id: c.id })
+            .catch(() => toast("the download failed", "error"))}>Download results</Button>
+          <a href={`#/cdr?campaign=${c.id}`} className="small">See its calls in the CDR Report</a>
+        </div>)}
 
       {upload && (
         <section className="mt-3">

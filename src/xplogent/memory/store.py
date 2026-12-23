@@ -1254,6 +1254,25 @@ class Store:
         rows = self._query("SELECT * FROM campaigns WHERE id=?", (campaign_id,))
         return self._campaign_row(rows[0]) if rows else None
 
+    def delete_campaign(self, campaign_id: int) -> str:
+        """Delete a campaign, its list and its upload history; its call records stay. "" when done,
+        else why not. Checked and deleted under one lock, so a call can't start in between."""
+        with self._lock:
+            row = self.conn.execute("SELECT enabled FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+            if row is None:
+                return "no such campaign"
+            if row[0]:
+                return "switch the campaign off first"
+            ph = ",".join("?" * len(self.LIVE_ITEM_STATES))
+            if self.conn.execute(f"SELECT COUNT(*) FROM campaign_items WHERE campaign_id=? AND state IN ({ph})",
+                                 (campaign_id, *self.LIVE_ITEM_STATES)).fetchone()[0]:
+                return "someone is being called right now: try again when the call has ended"
+            for table, col in (("campaign_items", "campaign_id"), ("campaign_uploads", "campaign_id"),
+                               ("campaigns", "id")):
+                self.conn.execute(f"DELETE FROM {table} WHERE {col}=?", (campaign_id,))
+            self.conn.commit()
+        return ""
+
     def list_campaigns(self) -> list[dict[str, Any]]:
         return [self._campaign_row(r) for r in self._query("SELECT * FROM campaigns ORDER BY id DESC")]
 

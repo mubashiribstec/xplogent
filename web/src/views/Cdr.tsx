@@ -8,6 +8,7 @@ import {
   downloadCdrCsv, getCall, getCdr,
 } from "../api";
 import { useToast } from "../components/Toast";
+import { hashParam, navigate } from "../lib/router";
 import { useConfirm } from "../ui/confirm";
 import { Badge, Button, EmptyState, Field, SelectField, Switch } from "../ui";
 import { CRM_TONE, CallDetail } from "./calls/Overview";
@@ -52,7 +53,9 @@ function loadSaved(): Saved {
 /** Every AI call, inbound and outbound: search, filter, totals and a CSV export. */
 export function Cdr() {
   const toast = useToast();
-  const [f, setF] = useState<Saved>(loadSaved);
+  const [campaign, setCampaign] = useState(Number(hashParam("campaign")) || 0);     // from a campaign's card
+  // One campaign's calls: all of them, whatever was filtered here last time.
+  const [f, setF] = useState<Saved>(() => (campaign ? { ...DEFAULTS, period: "all" } : loadSaved()));
   const [q, setQ] = useState("");
   const [query, setQuery] = useState("");                   // the search, once typing pauses
   const [page, setPage] = useState(1);
@@ -65,7 +68,9 @@ export function Cdr() {
   const [turns, setTurns] = useState<CallTurn[]>([]);
 
   const set = (u: Partial<Saved>) => { setF((old) => ({ ...old, ...u })); setPage(1); };
-  useEffect(() => { try { localStorage.setItem(SAVED, JSON.stringify(f)); } catch { /* storage blocked */ } }, [f]);
+  useEffect(() => {
+    if (!campaign) try { localStorage.setItem(SAVED, JSON.stringify(f)); } catch { /* storage blocked */ }
+  }, [f, campaign]);
   useEffect(() => { const t = setTimeout(() => { setQuery(q.trim()); setPage(1); }, 300); return () => clearTimeout(t); }, [q]);
 
   const filters: CdrFilters = useMemo(() => {
@@ -73,8 +78,8 @@ export function Cdr() {
       : f.period === "30d" ? { from: midnight(29) }
       : f.period === "custom" ? { from: dayStart(f.from), to: f.to ? (dayStart(f.to) ?? 0) + 86400 : undefined } : {};
     return { q: query, direction: f.direction, answered: f.answered, outcome: f.outcome, line: f.line, test: f.test,
-      transcripts: f.transcripts, sort: f.sort, ...range };
-  }, [f, query]);
+      transcripts: f.transcripts, sort: f.sort, campaign_id: campaign || undefined, ...range };
+  }, [f, query, campaign]);
 
   const seq = useRef(0);          // only the newest search may fill the table
   const load = useCallback(() => {
@@ -145,6 +150,11 @@ export function Cdr() {
         </div>
         <p className="dim mt-0">Every call the AI made or answered, from Xplogent's own records (not the CRM's).</p>
 
+        {campaign > 0 && (
+          <div className="row wrap mt-2" style={{ gap: 8, alignItems: "center" }}>
+            <Badge tone="info">Only campaign {campaign}</Badge>
+            <button type="button" className="linkx" onClick={() => { setCampaign(0); setF(loadSaved()); setPage(1); navigate("cdr", true); }}>Show every call</button>
+          </div>)}
         <div className="card">
           <div className="form-grid">
             <Field label="Search" hint="Number (any format), name, job, outcome, summary or call ID.">

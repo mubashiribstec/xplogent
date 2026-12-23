@@ -121,7 +121,7 @@ export function CallAgentCard({ toast, onChange }: { toast: Toaster; onChange: (
         ? <p className="dim">none yet</p>
         : <ul className="list">{info.knowledge_gaps.map((g) => (
             <li key={g.query}><b>{g.count}×</b> {g.query} <span className="dim">· last {fmt(g.last_ts)}</span></li>))}</ul>}
-      <p className="dim small">Add answers to these under Knowledge or Call training; they are the
+      <p className="dim small">Answer them in one step on the <a href="#/knowledge">Knowledge</a> page: they are the
         most useful things to teach the agent next.</p>
     </div>
   );

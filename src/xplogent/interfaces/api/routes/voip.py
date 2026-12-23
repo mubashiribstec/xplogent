@@ -343,6 +343,39 @@ async def voip_campaign_upload(campaign_id: int, request: Request, file: UploadF
     return out
 
 
+@router.post("/voip/campaigns/{campaign_id}/copy")
+def voip_campaign_copy(campaign_id: int):
+    """A new campaign (off, with an empty list) with this one's script, answers and settings. A
+    cold-calling sign-off is not copied: it was given for that campaign."""
+    cfg = load_config()
+    with Store(cfg.db_path) as store:
+        c = store.get_campaign(campaign_id)
+        if c is None:
+            return JSONResponse({"ok": False, "error": "no such campaign"}, status_code=404)
+        fields = {k: c[k] for k in store._CAMPAIGN_FIELDS if k not in ("enabled", "paused_reason", "cold_signoff")}
+        cid = store.create_campaign({**fields, "name": f"{str(c['name'])[:110]} (copy)", "enabled": 0})
+        view = _campaign_view(store, store.get_campaign(cid), cfg)
+    deps.audit_event("voip_campaign_copy", target=f"{campaign_id} -> {cid}", risk="medium")
+    return {"ok": True, "campaign": view}
+
+
+@router.delete("/voip/campaigns/{campaign_id}")
+def voip_campaign_delete(campaign_id: int):
+    """Delete a campaign and its list. Its calls stay in the CDR Report, and anyone it promised to
+    ring back goes on the callback list for a person."""
+    from xplogent.voip.dialler import hand_to_person
+
+    cfg = load_config()
+    with Store(cfg.db_path) as store:
+        promised = [it for it in store.waiting_callbacks() if it["campaign_id"] == campaign_id]
+        if problem := store.delete_campaign(campaign_id):
+            return JSONResponse({"ok": False, "error": problem}, status_code=404 if "no such" in problem else 409)
+        moved = sum(bool(hand_to_person(cfg, store, it, "Promised by a campaign that has been deleted."))
+                    for it in promised)
+    deps.audit_event("voip_campaign_delete", target=str(campaign_id), risk="high")
+    return {"ok": True, "callbacks_moved": moved}
+
+
 @router.get("/voip/campaigns/{campaign_id}/uploads")
 def voip_campaign_uploads(campaign_id: int) -> dict:
     """Every list uploaded to this campaign: file, when, and what it added."""
@@ -389,6 +422,47 @@ async def voip_qa() -> dict:
 
     return {"qa": list((load_config().voip or {}).get("common_qa") or []),
             "limits": {"pairs": MAX_PAIRS, "question": MAX_Q, "answer": MAX_A}}
+
+
+@router.post("/voip/qa/add")
+async def voip_qa_add(body: dict):
+    """Answer a question from a call: one more Common question. ``gap`` is the wording it was
+    asked in, which then leaves the list of unanswered questions."""
+    from xplogent.core.config import save_user_config
+    from xplogent.voip.qa import clean_qa
+    from xplogent.voip.service import settle_knowledge_gap
+
+    now = list((load_config().voip or {}).get("common_qa") or [])
+    pair = {"q": str(body.get("q") or ""), "a": str(body.get("a") or "")}
+    pairs, problem = clean_qa([*now, pair])
+    if not problem and not (pair["q"].strip() and pair["a"].strip()):
+        problem = "give both the question and its answer"
+    if problem:
+        return JSONResponse({"ok": False, "error": problem}, status_code=400)
+    save_user_config({"voip": {"common_qa": pairs}})
+    if str(body.get("gap") or "").strip():
+        settle_knowledge_gap(str(body["gap"]))
+    deps.audit_event("voip_common_qa", target=f"{len(pairs)} questions")
+    return {"ok": True, "qa": pairs}
+
+
+@router.get("/voip/knowledge-gaps")
+def voip_knowledge_gaps() -> dict:
+    """What callers asked that the knowledge base could not answer, most asked first."""
+    from xplogent.voip.service import top_knowledge_gaps
+
+    return {"gaps": top_knowledge_gaps(20)}
+
+
+@router.post("/voip/knowledge-gaps/dismiss")
+def voip_knowledge_gap_dismiss(body: dict):
+    from xplogent.voip.service import settle_knowledge_gap
+
+    query = str(body.get("query") or "").strip()
+    if not query:
+        return JSONResponse({"ok": False, "error": "which question?"}, status_code=400)
+    settle_knowledge_gap(query)
+    return {"ok": True}
 
 
 @router.put("/voip/qa")

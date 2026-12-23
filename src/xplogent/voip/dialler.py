@@ -195,6 +195,24 @@ def campaign_brief(c: dict[str, Any], base: dict[str, Any] | None = None, *, tes
     return b
 
 
+def hand_to_person(cfg: Config, store: Store, item: dict[str, Any], note: str) -> str:
+    """Put a campaign's promised callback on the callback list for a person. Returns its time as
+    spoken, or "" when they have opted out since."""
+    from xplogent.voip.callbacks import spoken
+
+    if store.is_dnc(item["phone"]):
+        store.update_item(item["id"], {"state": "skipped", "skip_reason": "do-not-call list"})
+        return ""
+    due = float(item["brief"].get("callback_due") or item["next_at"])
+    at = spoken(datetime.fromtimestamp(due, hours._zone(cfg.voip or {}, None)[0]))
+    store.update_item(item["id"], {"state": "done", "skip_reason": "on the callback list for a person"})
+    store.add_scheduled_callback(
+        int(item.get("last_call_id") or 0), item["phone"], due, spoken=at, note=note,
+        brief={k: v for k, v in item["brief"].items() if k != "lock_token"}, who="recruiter",
+        name=str(item.get("name") or (item["brief"].get("candidate") or {}).get("name") or ""))
+    return at
+
+
 def enable_problem(cfg: Config, campaign: dict[str, Any]) -> str:
     """Why this campaign can't be switched on ("" = it can)."""
     upload = is_upload(campaign)
@@ -277,26 +295,14 @@ class Dialler:
     def hand_over_missed_callbacks(self, cfg: Config, now: float) -> int:
         """Callbacks agreed on campaign calls that are over 6 hours late (the campaign was switched
         off, paused at its cap, the server was down…): a person gets them, with an alert."""
-        from xplogent.voip.callbacks import spoken
-
         with Store(cfg.db_path) as store:
             late = [it for it in store.waiting_callbacks()
                     if now - float(it["brief"].get("callback_due") or it["next_at"]) > CALLBACK_LATE_S]
             for it in late:
-                due = float(it["brief"].get("callback_due") or it["next_at"])
-                if store.is_dnc(it["phone"]):
-                    store.update_item(it["id"], {"state": "skipped", "skip_reason": "do-not-call list"})
-                    continue
-                store.update_item(it["id"], {"state": "done", "skip_reason": "callback missed: on the callback list "
-                                                                             "for a person"})
-                name = str(it.get("name") or (it["brief"].get("candidate") or {}).get("name") or "")
-                at = spoken(datetime.fromtimestamp(due, hours._zone(cfg.voip or {}, None)[0]))
-                store.add_scheduled_callback(int(it.get("last_call_id") or 0), it["phone"], due, spoken=at,
-                                             note="We promised to ring them back at this time and didn't.",
-                                             brief={k: v for k, v in it["brief"].items() if k != "lock_token"},
-                                             who="recruiter", name=name)
-                alerts.alert("campaign_callback_missed", f"A callback promised to {it['phone']} ({at}) was missed: "
-                             "its campaign wasn't calling. It is on the callback list: call them yourself.")
+                at = hand_to_person(cfg, store, it, "We promised to ring them back at this time and didn't.")
+                if at:
+                    alerts.alert("campaign_callback_missed", f"A callback promised to {it['phone']} ({at}) was "
+                                 "missed: its campaign wasn't calling. It is on the callback list: call them yourself.")
         return len(late)
 
     async def _run_campaign(self, cfg: Config, c: dict[str, Any], now: float) -> str:
@@ -389,6 +395,13 @@ class Dialler:
             store.update_item(item["id"], {"next_at": now + CHECK_RETRY_S, "skip_reason": why[:160]})
         return "stop"
 
+    @staticmethod
+    def _start_item(cfg: Config, item_id: int, attempt: int, brief: dict[str, Any]) -> bool:
+        """Mark the person as being rung; False if they were taken off the list during the checks."""
+        with Store(cfg.db_path) as store:
+            store.update_item(item_id, {"state": "dialling", "attempts": attempt, "brief": brief, "skip_reason": ""})
+            return store.get_item(item_id) is not None
+
     def _skip(self, cfg: Config, item: dict[str, Any], reason: str) -> str:
         with Store(cfg.db_path) as store:
             store.update_item(item["id"], {"state": "skipped", "skip_reason": reason})
@@ -445,9 +458,9 @@ class Dialler:
         brief = {**campaign_brief(c, item["brief"]), "campaign_item_id": item["id"], "attempt": attempt,
                  "final_attempt": attempt >= p["max_attempts"], "max_call_seconds": max_s,
                  "per_call_cost_cap": float(c.get("per_call_cost_cap") or 0), "lock_token": lock["lock_token"]}
-        with Store(cfg.db_path) as store:
-            store.update_item(item["id"], {"state": "dialling", "attempts": attempt, "brief": brief,
-                                           "skip_reason": ""})
+        if not self._start_item(cfg, item["id"], attempt, brief):
+            await crm.dial_unlock(cfg, phone, lock["lock_token"])
+            return "removed"
         self._dials[c["id"]].append(now)
         res = await self.service.dial(phone, cfg, via=c["line"], brief=brief)
         if res.get("ok"):
@@ -559,9 +572,8 @@ class Dialler:
         attempt = int(item["attempts"]) + 1
         brief = {**campaign_brief(c, item["brief"]), "campaign_item_id": item["id"], "attempt": attempt,
                  "final_attempt": attempt >= p["max_attempts"]}
-        with Store(cfg.db_path) as store:
-            store.update_item(item["id"], {"state": "dialling", "attempts": attempt, "brief": brief,
-                                           "skip_reason": ""})
+        if not self._start_item(cfg, item["id"], attempt, brief):
+            return "removed"
         self._dials[c["id"]].append(now)
         res = await self.service.dial(phone, cfg, via=c["line"], brief=brief)
         if res.get("ok"):

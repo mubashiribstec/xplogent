@@ -278,6 +278,14 @@ export interface QaPair { q: string; a: string }
 export async function getCommonQa(): Promise<{ qa: QaPair[]; limits: { pairs: number; question: number; answer: number } }> {
   return (await fetch("/voip/qa")).json();
 }
+export interface KnowledgeGap { query: string; count: number; last_ts: number }
+export async function getKnowledgeGaps(): Promise<{ gaps: KnowledgeGap[] }> {
+  return (await fetch("/voip/knowledge-gaps")).json();
+}
+export const answerKnowledgeGap = (gap: string, q: string, a: string) =>
+  postJSON<{ ok: boolean; error?: string; qa?: QaPair[] }>("/voip/qa/add", { gap, q, a });
+export const dismissKnowledgeGap = (query: string) =>
+  postJSON<{ ok: boolean; error?: string }>("/voip/knowledge-gaps/dismiss", { query });
 export async function saveCommonQa(qa: QaPair[]): Promise<{ ok: boolean; error?: string; qa?: QaPair[] }> {
   return jsonOrError(await fetch("/voip/qa", { method: "PUT", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ qa }) }));
@@ -533,6 +541,10 @@ export const getCampaignUploads = async (id: number): Promise<{ uploads: Campaig
 export const deleteCampaignUpload = async (id: number, uploadId: number):
   Promise<{ ok: boolean; error?: string; removed?: number; kept_live?: number }> =>
   jsonOrError(await fetch(`/voip/campaigns/${id}/uploads/${uploadId}`, { method: "DELETE" }));
+export const copyCampaign = (id: number) =>
+  postJSON<{ ok: boolean; error?: string; campaign?: Campaign }>(`/voip/campaigns/${id}/copy`);
+export const deleteCampaign = async (id: number): Promise<{ ok: boolean; error?: string; callbacks_moved?: number }> =>
+  jsonOrError(await fetch(`/voip/campaigns/${id}`, { method: "DELETE" }));
 export const deleteCampaignItem = async (id: number, itemId: number): Promise<{ ok: boolean; error?: string }> =>
   jsonOrError(await fetch(`/voip/campaigns/${id}/items/${itemId}`, { method: "DELETE" }));
 export const clearCampaignItems = async (id: number): Promise<{ ok: boolean; error?: string; removed?: number; kept_live?: number }> =>

@@ -627,13 +627,30 @@ def top_knowledge_gaps(limit: int = 20) -> list[dict[str, Any]]:
 
     counts: Counter[str] = Counter()
     latest: dict[str, tuple[str, float]] = {}   # key -> (wording last used, when)
+    settled: set[str] = set()                   # answered or dismissed on the Knowledge page
     for rec in jsonl.read(knowledge_gap_path()):
         query = " ".join(str(rec.get("query", "")).split())
-        if query and not is_small_talk(query):           # "hi" is not a knowledge gap
-            counts[query.lower()] += 1
-            latest[query.lower()] = (query, float(rec.get("ts") or 0))
+        if rec.get("settled"):
+            settled.add(_gap_key(query))
+        elif query and not is_small_talk(query):         # "hi" is not a knowledge gap
+            counts[_gap_key(query)] += 1
+            latest[_gap_key(query)] = (query, float(rec.get("ts") or 0))
+    for key in settled:
+        counts.pop(key, None)
     return [{"query": latest[k][0], "count": n, "last_ts": latest[k][1]}
             for k, n in counts.most_common(limit)]
+
+
+def _gap_key(query: str) -> str:
+    """The same question however it was punctuated: "Do you pay weekly?" = "do you pay weekly"."""
+    return " ".join(re.findall(r"\w+", query.lower())) or query.lower()
+
+
+def settle_knowledge_gap(query: str) -> None:
+    """This question has been answered, or isn't worth answering: leave it out of the report."""
+    from xplogent.voip import jsonl
+
+    jsonl.append(knowledge_gap_path(), {"ts": time.time(), "query": " ".join(query.split())[:500], "settled": True})
 
 
 def log_knowledge_gap(query: str) -> None:

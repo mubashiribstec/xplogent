@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookText, FilePlus2, FileUp, MessageCircleQuestion, Save, Search, Trash2, X } from "lucide-react";
+import { BookText, FilePlus2, FileUp, HelpCircle, MessageCircleQuestion, Save, Search, Trash2, X } from "lucide-react";
 import {
-  DocInfo, QaPair, deleteDoc, getCommonQa, getDoc, getDocs, ingestDocs, saveCommonQa, saveDoc, searchDocs, uploadDoc,
+  DocInfo, KnowledgeGap, QaPair, answerKnowledgeGap, deleteDoc, dismissKnowledgeGap, getKnowledgeGaps, getCommonQa, getDoc, getDocs, ingestDocs, saveCommonQa, saveDoc, searchDocs, uploadDoc,
 } from "../api";
 import { QaEditor } from "../components/QaEditor";
 import { useToast } from "../components/Toast";
@@ -29,10 +29,13 @@ export function Knowledge() {
   const [hits, setHits] = useState<any[]>([]);
   const [qa, setQa] = useState<QaPair[]>([]);
 
+  const [gaps, setGaps] = useState<KnowledgeGap[]>([]);
+  const loadGaps = () => getKnowledgeGaps().then((r) => setGaps(r.gaps ?? [])).catch(() => {});
   const reload = () => getDocs().then((r) => setDocs(r.documents ?? [])).catch(() => setDocs([]));
   useEffect(() => {
     reload();
     getCommonQa().then((r) => setQa(r.qa ?? [])).catch(() => {});
+    loadGaps();
     const wanted = Number(hashParam("doc"));
     if (wanted) show(wanted);
   }, []);
@@ -111,6 +114,27 @@ export function Knowledge() {
       <div className="pane-wide">
         <div className="page-head"><h1><BookText size={22} /> Knowledge</h1>
           <span className="dim">what the agent answers from, in chat and on calls</span></div>
+
+        {gaps.length > 0 && (
+          <div className="card">
+            <h3><HelpCircle size={16} /> Callers asked, the agent couldn't answer ({gaps.length})</h3>
+            <p className="dim">Nothing in the knowledge base covered these. Write the answer once: it joins the Common
+              questions below, and every call uses it from then on.</p>
+            {gaps.map((g) => (
+              <GapRow key={g.query} gap={g}
+                onAnswer={async (question, answer) => {
+                  const r = await answerKnowledgeGap(g.query, question, answer);
+                  if (!r.ok) { toast(r.error ?? "not saved", "error"); return; }
+                  setQa(r.qa ?? []);
+                  toast("added to the Common questions: every call uses it from now on", "success");
+                  loadGaps();
+                }}
+                onDismiss={async () => {
+                  const r = await dismissKnowledgeGap(g.query);
+                  if (!r.ok) { toast(r.error ?? "failed", "error"); return; }
+                  loadGaps();
+                }} />))}
+          </div>)}
 
         <div className="card">
           <h3><MessageCircleQuestion size={16} /> Common questions</h3>
@@ -200,6 +224,38 @@ export function Knowledge() {
           </div>
         </details>
       </div>
+    </div>
+  );
+}
+
+/** One question from a call the agent couldn't answer: answer it here, or take it off the list. */
+function GapRow({ gap, onAnswer, onDismiss }: {
+  gap: KnowledgeGap; onAnswer: (question: string, answer: string) => Promise<void>; onDismiss: () => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [question, setQuestion] = useState(gap.query.slice(0, 200));
+  const [answer, setAnswer] = useState("");
+  const [busy, setBusy] = useState(false);
+  const run = async (what: () => Promise<void>) => { setBusy(true); try { await what(); } finally { setBusy(false); } };
+  return (
+    <div className="gap-row">
+      <div className="row wrap" style={{ justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+        <span><b>{gap.query}</b> <span className="dim small">asked {gap.count === 1 ? "once" : `${gap.count} times`}, last on {day(gap.last_ts)}</span></span>
+        <span className="row" style={{ gap: 6 }}>
+          <Button size="sm" variant={open ? "secondary" : "primary"} aria-expanded={open} onClick={() => setOpen(!open)}>
+            {open ? "Close" : "Add answer"}</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => run(onDismiss)}>Dismiss</Button>
+        </span>
+      </div>
+      {open && (
+        <div className="mt-2">
+          <label className="bud"><span className="lbl-sm">Question (tidy it up if you like)</span>
+            <input value={question} maxLength={200} onChange={(e) => setQuestion(e.target.value)} /></label>
+          <label className="bud mt-2"><span className="lbl-sm">Answer to give</span>
+            <textarea rows={2} autoFocus value={answer} maxLength={600} onChange={(e) => setAnswer(e.target.value)} /></label>
+          <Button className="mt-2" icon={Save} variant="primary" loading={busy} disabled={busy || !question.trim() || !answer.trim()}
+            onClick={() => run(() => onAnswer(question.trim(), answer.trim()))}>Save answer</Button>
+        </div>)}
     </div>
   );
 }

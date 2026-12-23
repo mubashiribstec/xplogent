@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FileUp, Plus, Save, Trash2 } from "lucide-react";
 import type { QaPair } from "../api";
 import { Button } from "../ui";
@@ -15,7 +15,16 @@ export function QaEditor({ value, onSave, emptyHint }: {
   const [rows, setRows] = useState<QaPair[]>(value);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { if (!dirty) setRows(value); }, [value, dirty]);
+  const before = useRef(value);
+  useEffect(() => {
+    // Saved elsewhere meanwhile (e.g. an answer added from a caller's question): with edits in
+    // progress, take in what is new, or saving them would drop it.
+    const known = new Set(before.current.map((r) => r.q));
+    const added = value.filter((r) => !known.has(r.q));
+    before.current = value;
+    if (!dirty) setRows(value);
+    else if (added.length) setRows((rs) => [...rs, ...added.filter((a) => !rs.some((r) => r.q === a.q))]);
+  }, [value, dirty]);
 
   const edit = (i: number, part: Partial<QaPair>) => {
     setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...part } : r)));

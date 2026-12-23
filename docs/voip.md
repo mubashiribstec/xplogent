@@ -321,9 +321,13 @@ How each call uses it, in every mode:
   - The agent answers in that sense, briefly, in its own words.
   - Each campaign can add its own list on its card or on the Test tab. A campaign's answers come
     first and override a common answer to the same question.
+- **Callers asked, the agent couldn't answer:** shown at the top of the page when there are any,
+  most asked first. **Add answer** saves it as a Common question. **Dismiss** takes it off the
+  list for good.
 - **Add a call to training:** in the CDR Report, open a call and press **Add to training**. Its
   transcript becomes training material: it is searched during calls, and read when the playbook
-  is built from calls.
+  is built from calls. Names, phone numbers, emails and postcodes are removed first, and a call
+  is added once only.
 
 The API's own Swagger page is at `/api-docs`. It used to be at `/docs`, where it hid the
 knowledge-base list.
@@ -461,7 +465,22 @@ it will be heard.
 
 **Retries:** no answer, busy and voicemail are tried again with the campaign's retry policy, but
 never more than **twice in one calendar day** per person (calling-hours time zone). A third try
-waits until the next day.
+waits until the next day. Internal extensions and your saved test numbers have no daily limit.
+
+**When the line is at fault** (refused, no reply from the phone server), the person's tries are not
+used up. They are tried again later and the campaign carries on with the next person. A number the
+line refuses 3 times while other calls work is skipped, with the reason shown.
+
+**Callbacks the AI promised:** if the campaign isn't calling at the agreed time and the callback is
+over 6 hours late, it goes on the callback list for a person, with an alert.
+
+**Copy, delete, results** (buttons on every campaign's card, CRM campaigns too):
+- **Copy** makes a new campaign, switched off, with the same script, opening line, answers and
+  settings. The list and a cold-calling sign-off are not copied.
+- **Delete** works once the campaign is off and nobody is being called. Its calls stay in the CDR
+  Report, and promised callbacks move to the callback list for a person.
+- **Download results** gives its calls as a CSV. **See its calls in the CDR Report** opens the
+  report for that campaign only.
 
 **Recruiter callbacks** appear in Calls → Overview → **Callbacks** as "recruiter (dial yourself)",
 with the name, number, agreed time and a note. The AI never dials them. Ring the person from your
@@ -486,6 +505,9 @@ outbound. It comes from Xplogent's own database, so it works with or without the
   press **Delete this call**.
 - This deletes the call record, its transcript, its diagnostics and its recording file.
 - A call that is still going on is never deleted.
+- A call whose summary has not reached the CRM yet is kept, and the message says so.
+- Deleting calls doesn't reset the calling limits or spending caps: the number, time and cost are
+  remembered for 8 days for that purpose only.
 - There is no undo, and a summary already sent to the CRM stays in the CRM.
 - Every delete is written to the audit log.
 
