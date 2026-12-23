@@ -542,9 +542,9 @@ export const clearCampaignItems = async (id: number): Promise<{ ok: boolean; err
 export const deleteCall = async (id: number): Promise<{ ok: boolean; error?: string }> =>
   jsonOrError(await fetch(`/voip/calls/${id}`, { method: "DELETE" }));
 export const deleteCalls = (ids: number[]) =>
-  postJSON<{ ok: boolean; error?: string; deleted?: number[]; refused_live?: number[] }>("/voip/calls/delete", { ids });
+  postJSON<{ ok: boolean; error?: string; deleted?: number[]; refused_live?: number[]; kept_unsent?: number[] }>("/voip/calls/delete", { ids });
 export const deleteTestCalls = () =>
-  postJSON<{ ok: boolean; error?: string; deleted?: number[]; refused_live?: number[] }>("/voip/calls/delete-tests");
+  postJSON<{ ok: boolean; error?: string; deleted?: number[]; refused_live?: number[]; kept_unsent?: number[] }>("/voip/calls/delete-tests");
 export const callToTraining = (id: number) =>
   postJSON<{ ok: boolean; error?: string; item_id?: number }>(`/voip/calls/${id}/training`);
 export interface CampaignItem {

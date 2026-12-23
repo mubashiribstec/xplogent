@@ -823,7 +823,11 @@ class SipTrunk(asyncio.DatagramProtocol):
             call.invite = msg
             return msg
 
+        heard = False                            # anything at all from the phone server
+
         def provisional(resp: SipMessage) -> None:
+            nonlocal heard
+            heard = True
             if resp.status in (180, 183):
                 call.remote_tag = header_param(resp.get("To"), "tag") or call.remote_tag
                 settle({"ok": True, "via": self.via_name, "call": {"sip_call_id": call.call_id},
@@ -842,7 +846,9 @@ class SipTrunk(asyncio.DatagramProtocol):
                                                           on_provisional=provisional,
                                                           on_error_ack=ack_error)
         except Exception as exc:  # noqa: BLE001
-            self.last_error = f"call to {call.number}: {exc}"
+            # Silence from the phone server is our problem, not the person's "no answer".
+            why = exc if heard or not isinstance(exc, TimeoutError) else "no response from the phone server"
+            self.last_error = f"call to {call.number}: {why}"
             self._not_answered(call, early, self.last_error)
             settle({"ok": False, "error": self.last_error})
             await self._end(call)

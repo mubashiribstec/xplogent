@@ -47,43 +47,77 @@ LINES = ("telnyx", "sip", "extension")
 CONSENT = ("applied", "registered", "cold")
 
 
+# ── whose fault was it? ─────────────────────────────────────────────────────────────
+# "call to <number>: <SIP status or our own error>" is what a SIP line reports; "Telnyx: <cause>"
+# is Telnyx's hangup cause for a call it placed; anything else is our own error text.
+_CALL_TO = re.compile(r"^\s*call to [^:]*:\s*", re.I)
+_LINE_CODES = {401, 402, 403, 407}
+_OUR_CODES = {500, 502, 503, 504}
+_LINE_FAULT = re.compile(r"\b(401|402|403|407)\b|unauthori[sz]ed|forbidden|proxy authentication|not set up"
+                         r"|not switched on|not registered|voip is disabled|set your telnyx|application id"
+                         r"|insufficient (funds|balance|credit)", re.I)
+_OUR_FAULT = re.compile(r"too many calls|\bRTP\b:|no response from the phone server|connection attempts failed"
+                        r"|connecterror|can't be reached|can't be checked|\b(500|502|503|504)\b|timed? ?out"
+                        r"|timeouterror|connection (refused|reset|error)|refused the call:\s*$", re.I)
+_BAD_NUMBER = re.compile(r"not a valid phone number|never dials emergency", re.I)
+OUR_FAULT_RETRIES = 3                    # then it counts as a normal failed attempt (no endless loop)
+OUR_FAULT_WAIT_S = 900
+LINE_FAULT_WAIT_S = 900                  # the person goes to the back of the queue this long
+LINE_FAULT_HOLD_S = 60                   # and the campaign leaves the line alone for a minute
+LINE_FAULT_STRIKES = 3                   # refused this often while others go through: skip the number
+CHECK_RETRY_S = 300                      # a CRM / TPS check that gave no answer for one person
+
+
+def _what_failed(reason: str) -> str:
+    """The reason without "call to <number>:": an extension such as 403 or 600 is a number, not
+    a SIP status."""
+    return _CALL_TO.sub("", reason or "").strip()
+
+
+def classify_failure(reason: str) -> str:
+    """Why a dial failed: ``callee`` (their answer: it counts as a try), ``line`` (our line
+    refused it: credentials, not set up), ``ours`` (a passing problem on our side) or ``number``
+    (it can never be dialled)."""
+    text = reason or ""
+    if _BAD_NUMBER.search(text):
+        return "number"
+    if re.match(r"\s*telnyx:", text, re.I):
+        return "callee"                  # Telnyx placed the call; "timeout" = nobody picked up
+    rest = _what_failed(text)
+    if _CALL_TO.match(text):
+        if not rest:
+            return "ours"                # the attempt broke without a word from the phone server
+        if m := re.match(r"(\d{3})\b", rest):
+            code = int(m.group(1))
+            return "line" if code in _LINE_CODES else "ours" if code in _OUR_CODES else "callee"
+    if _LINE_FAULT.search(rest):
+        return "line"
+    return "ours" if _OUR_FAULT.search(rest) else "callee"
+
+
+def line_fault(reason: str) -> bool:
+    """The dial failed because of our line (credentials, line off), not the callee."""
+    return classify_failure(reason) == "line"
+
+
+def our_fault(reason: str) -> bool:
+    """The dial failed on our side for a passing reason (line full, no RTP port, the carrier or
+    the CRM down, a network timeout): no attempt, no call row, no summary."""
+    return classify_failure(reason) == "ours"
+
+
+def invalid_number(reason: str) -> bool:
+    return classify_failure(reason) == "number"
+
+
 def unanswered_outcome(reason: str) -> str:
     """A failed or unanswered dial → the CRM outcome (SIP status codes or Telnyx causes)."""
-    text = (reason or "").lower()
+    text = _what_failed(reason).lower().replace("_", " ")
     if re.search(r"\b486\b|\b600\b|busy", text):
         return "busy"
     if re.search(r"\b(404|410|484|604)\b|unallocated|invalid number|not found|unobtainable", text):
         return "number_unobtainable"
     return "no_answer"
-
-
-# Our own line failing (not the candidate's phone): never counts as an attempt.
-_LINE_FAULT = re.compile(r"\b(401|402|403|407)\b|unauthori[sz]ed|forbidden|proxy authentication|not set up"
-                         r"|not switched on|not registered|voip is disabled|set your telnyx|application id"
-                         r"|insufficient (funds|balance|credit)", re.I)
-
-
-def line_fault(reason: str) -> bool:
-    """The dial failed because of our line (credentials, line off), not the callee."""
-    return bool(_LINE_FAULT.search(reason or ""))
-
-
-# Our side failed for a passing reason (busy line, no RTP port, the carrier or the CRM
-# down, a network timeout): not the callee's answer, so no attempt, no call row, no summary.
-_OUR_FAULT = re.compile(r"too many calls|\bRTP\b:|connection attempts failed|connecterror|can't be reached|can't be checked"
-                        r"|\b(500|502|503|504)\b|timed? ?out|timeouterror|connection (refused|reset|error)"
-                        r"|call to [^:]*:\s*$", re.I)
-OUR_FAULT_RETRIES = 3                    # then it counts as a normal failed attempt (no endless loop)
-OUR_FAULT_WAIT_S = 900
-
-
-def our_fault(reason: str) -> bool:
-    """The dial failed on our side for a passing reason, not because of the callee."""
-    return bool(_OUR_FAULT.search(reason or "")) and not line_fault(reason)
-
-
-def invalid_number(reason: str) -> bool:
-    return bool(re.search(r"not a valid phone number|never dials emergency", reason or "", re.I))
 
 
 def log_unanswered_call(cfg: Config, phone: str, brief: dict[str, Any], reason: str) -> tuple[int, str]:
@@ -193,6 +227,8 @@ class Dialler:
         self.service = service
         self._dials: dict[int, deque[float]] = defaultdict(deque)   # campaign -> dial start times
         self._refilled: dict[int, float] = {}                         # campaign -> last CRM refill
+        self._line_hold: dict[int, float] = {}        # campaign -> its line refused a dial: wait until
+        self._last_ok: dict[int, float] = {}          # campaign -> when its line last took a call
         self._busy = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
 
@@ -255,6 +291,8 @@ class Dialler:
             return problem
         if problem := line_not_ready(c.get("line", "")):
             return problem
+        if now < self._line_hold.get(c["id"], 0):
+            return "waiting a minute: the line refused a call"
         in_flight = counts.get("dialling", 0) + counts.get("in_call", 0)
         recent = self._dials[c["id"]]
         while recent and now - recent[0] >= 60:
@@ -314,6 +352,13 @@ class Dialler:
             store.update_item(item_id, {"state": "retry_wait", "attempts": max(0, attempt - 1),
                                         "next_at": now + wait, "skip_reason": str(res.get("error") or "")[:160]})
 
+    def _defer(self, cfg: Config, item: dict[str, Any], now: float, why: str) -> str:
+        """A check gave no answer for this person: don't dial them now (fail closed), and let the
+        next person be tried instead of standing first in the queue for ever."""
+        with Store(cfg.db_path) as store:
+            store.update_item(item["id"], {"next_at": now + CHECK_RETRY_S, "skip_reason": why[:160]})
+        return "stop"
+
     def _skip(self, cfg: Config, item: dict[str, Any], reason: str) -> str:
         with Store(cfg.db_path) as store:
             store.update_item(item["id"], {"state": "skipped", "skip_reason": reason})
@@ -333,8 +378,8 @@ class Dialler:
                                                                   "trying again tomorrow"})
                 return "held"
         found = await crm.lookup(cfg, phone, direction="outbound", sale_id=c.get("sale_id"))
-        if not found["ok"]:
-            return "stop"                                  # can't confirm do-not-call: don't dial
+        if not found["ok"]:                                # can't confirm do-not-call: don't dial
+            return self._defer(cfg, item, now, f"the CRM check failed: {found.get('error') or 'no answer'}")
         contact = found.get("contact") or {}
         if contact.get("do_not_call"):
             return self._skip(cfg, item, "do not call (CRM)")
@@ -351,7 +396,7 @@ class Dialler:
                 if not tps["ok"]:
                     alerts.alert("tps_unreachable", f"TPS screening failed, so campaign '{c['name']}' is not "
                                                     f"dialling: {tps['error']}")
-                    return "stop"
+                    return self._defer(cfg, item, now, f"TPS check: {tps['error']}")
                 if reg := compliance.registered(tps["results"].get(phone)):
                     return self._skip(cfg, item, f"registered with {reg.upper()}")
         max_s = int(c.get("max_call_seconds") or 480)
@@ -362,7 +407,7 @@ class Dialler:
                                                "skip_reason": f"being called by {lock['locked_by'] or 'someone'}"})
             return "locked"
         if not lock["ok"]:
-            return "stop"
+            return self._defer(cfg, item, now, f"the CRM dial lock failed: {lock.get('error') or 'no answer'}")
         p = policy(c)
         attempt = int(item["attempts"]) + 1
         # Through campaign_brief, as uploads, tests and the preview do: the campaign's own opening
@@ -376,6 +421,7 @@ class Dialler:
         self._dials[c["id"]].append(now)
         res = await self.service.dial(phone, cfg, via=c["line"], brief=brief)
         if res.get("ok"):
+            self._last_ok[c["id"]] = time.time()
             return "dialled"
         if res.get("hours") or res.get("cost_cap"):           # a rule changed in between: not an attempt
             self._hold_for_rule(cfg, item["id"], attempt, res, now)
@@ -397,10 +443,22 @@ class Dialler:
 
     async def _line_fault(self, cfg: Config, c: dict[str, Any], item_id: int, attempt: int, phone: str,
                           lock_token: str, error: str) -> None:
-        """Our line refused the dial: put the item back untouched and tell someone."""
+        """Our line refused the dial: no try is used, the person goes to the back of the queue and
+        someone is told. A number refused again and again while the line takes other calls is the
+        number's problem (barred, wrong): it is skipped, with the reason."""
+        cid, now = int(c.get("id") or 0), time.time()
+        self._line_hold[cid] = now + LINE_FAULT_HOLD_S
         with Store(cfg.db_path) as store:
-            store.update_item(item_id, {"state": "queued", "attempts": max(0, attempt - 1),
-                                        "skip_reason": f"line problem: {error[:120]}"})
+            item = store.get_item(item_id) or {}
+            brief = dict(item.get("brief") or {})
+            strikes, first = int(brief.get("line_faults") or 0) + 1, float(brief.get("line_fault_at") or now)
+            brief.update(line_faults=strikes, line_fault_at=first)
+            fields = {"state": "queued", "attempts": max(0, attempt - 1), "next_at": now + LINE_FAULT_WAIT_S,
+                      "brief": brief, "skip_reason": f"line problem: {error[:120]}"}
+            refused = strikes >= LINE_FAULT_STRIKES and self._last_ok.get(cid, 0) > first
+            if refused:
+                fields.update(state="skipped", skip_reason=f"the line refuses this number: {error[:120]}")
+            store.update_item(item_id, fields)
         if lock_token:                       # an uploaded contact has no CRM lock
             await crm.dial_unlock(cfg, phone, lock_token)
         alerts.alert("campaign_line", f"Campaign '{c.get('name', '')}' can't dial: the {c.get('line', '')} line "
@@ -461,7 +519,7 @@ class Dialler:
                 if not tps["ok"]:
                     alerts.alert("tps_unreachable", f"TPS screening failed, so campaign '{c['name']}' is not "
                                                     f"dialling: {tps['error']}")
-                    return "stop"
+                    return self._defer(cfg, item, now, f"TPS check: {tps['error']}")
                 if reg := compliance.registered(tps["results"].get(phone)):
                     return self._skip(cfg, item, f"registered with {reg.upper()}")
         p = policy(c)
@@ -474,6 +532,7 @@ class Dialler:
         self._dials[c["id"]].append(now)
         res = await self.service.dial(phone, cfg, via=c["line"], brief=brief)
         if res.get("ok"):
+            self._last_ok[c["id"]] = time.time()
             return "dialled"
         if res.get("hours") or res.get("cost_cap"):           # a rule changed in between: not an attempt
             self._hold_for_rule(cfg, item["id"], attempt, res, now)
@@ -520,6 +579,10 @@ class Dialler:
             p = policy(c)
             attempts = int(item["attempts"])
             fields: dict[str, Any] = {"last_outcome": outcome, "last_call_id": call_id}
+            brief = {k: v for k, v in item["brief"].items()        # it got through: start those counts again
+                     if k not in ("our_faults", "line_faults", "line_fault_at")}
+            if len(brief) != len(item["brief"]):
+                fields["brief"] = brief
             if outcome == "callback" and callback_at:
                 at = datetime.fromisoformat(callback_at)
                 fields.update(state="retry_wait", next_at=at.timestamp(), attempts=max(0, attempts - 1))
@@ -570,6 +633,22 @@ class Dialler:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def _settle_from_call(self, cfg: Config, item: dict[str, Any]) -> bool:
+        """A stuck item whose call did happen moves on with that call's own result: never a made-up
+        "no answer" (and another ring) for someone we have spoken to."""
+        if item["state"] != "in_call" or not item.get("last_call_id"):
+            return False
+        with Store(cfg.db_path) as store:
+            call = store.get_call(int(item["last_call_id"]))
+            if call is None:
+                return False
+            outcome = str(call.get("outcome") or "")
+            if call.get("status") == "active" or not outcome:       # answered, then lost: not a "no answer"
+                outcome = "interrupted"
+                store.end_call(call["id"], outcome=outcome, summary=call.get("summary") or "The call was cut off.")
+        await self.advance(cfg, item["id"], outcome, call["id"])
+        return True
+
     async def sweep_stale(self, cfg: Config, now: float) -> None:
         """Items stuck in dialling / in call with no live call (a carrier that never said)."""
         with Store(cfg.db_path) as store:
@@ -580,6 +659,8 @@ class Dialler:
             if item["id"] in live:
                 continue
             try:
+                if await self._settle_from_call(cfg, item):
+                    continue
                 await self.record_unanswered(cfg, item["id"], "no answer (the line gave no result)")
             except Exception:  # noqa: BLE001 - one bad item must not leave the rest stuck
                 _log.exception("stale campaign item %s could not be closed", item["id"])

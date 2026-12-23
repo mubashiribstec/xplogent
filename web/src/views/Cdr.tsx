@@ -95,10 +95,11 @@ export function Cdr() {
 
   const toggle = (id: number) => setPicked((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const NO_UNDO = "The call record, its transcript and its recording are deleted. There is no undo. A summary already sent to the CRM stays in the CRM.";
-  const report = (r: { ok: boolean; error?: string; deleted?: number[]; refused_live?: number[] }) => {
+  const report = (r: { ok: boolean; error?: string; deleted?: number[]; refused_live?: number[]; kept_unsent?: number[] }) => {
     if (!r.ok) { toast(r.error ?? "not deleted", "error"); return; }
     const n = r.deleted?.length ?? 0;
-    toast(`${n} call${n === 1 ? "" : "s"} deleted${r.refused_live?.length ? ` · ${r.refused_live.length} still live, kept` : ""}`, "success");
+    toast(`${n} call${n === 1 ? "" : "s"} deleted${r.refused_live?.length ? ` · ${r.refused_live.length} still live, kept` : ""}${
+      r.kept_unsent?.length ? ` · ${r.kept_unsent.length} kept until the CRM has their summary` : ""}`, "success");
     setPicked(new Set()); setOpen(null); load();
   };
   const removePicked = async () => {

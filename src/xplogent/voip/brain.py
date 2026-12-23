@@ -458,6 +458,8 @@ class CallBrain:
     def instruct(self, note: str) -> None:
         if note.strip():
             self.notes.append(note.strip()[:500])
+            if self.sources is not None:           # what a supervisor tells it to say is a fact
+                self.sources.add(note)
 
     def enable_guard(self, kinds: tuple[str, ...], today: Any = None) -> None:
         """Check money / hours / dates in every sentence before it is spoken."""
@@ -467,7 +469,10 @@ class CallBrain:
 
         self.guard_kinds = tuple(kinds)
         self.sources = Sources()
-        for text in (self.persona, self.playbook, self.training, *self.preloaded, *brief_sections(self.brief),
+        # The owner's approved answers are facts too: "£12.60 an hour" written there must be said.
+        earlier = previous_calls_section(self.previous_calls) if self.previous_calls else ""
+        for text in (self.persona, self.playbook, self.training, self.qa_text, *self.notes, earlier,
+                     *self.preloaded, *brief_sections(self.brief),
                      " ".join(str(v) for v in (self.contact or {}).get("fields", {}).values())):
             self.sources.add(text)
         start = today or date.today()          # the calendar is a fact: the next two weeks
@@ -592,6 +597,8 @@ class CallBrain:
             outcome = outcome if outcome in OUTCOMES else "other"
             if st.callback_at and outcome in ("interested", "resolved", "other", "callback"):
                 outcome = st.outcome                   # a booked callback stays the result
+            if st.do_not_call:
+                outcome = "do_not_call"                # an opt-out is never overwritten
             st.outcome = outcome
             st.summary = str(args.get("summary", ""))
             if outcome in CLOSING_OUTCOMES and not st.closing_since:

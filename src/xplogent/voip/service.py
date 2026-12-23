@@ -530,7 +530,7 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
     brain.outreach = outreach
     brain.max_sentences = int(brief.get("max_sentences") or 0) if outreach else 0
     from xplogent.voip.qa import qa_section
-    brain.qa_text = qa_section(v.get("common_qa"), brief.get("faq"))
+    brain.qa_text = render_template(qa_section(v.get("common_qa"), brief.get("faq")), variables)
     brain.context_query = call_context_query(v, brief, contact)
     start_name = str((contact or {}).get("name") or ((brief.get("candidate") or {}).get("name")) or "")
     if start_name:
@@ -695,15 +695,28 @@ def end_reason(session: Any, st: Any) -> str:
 
 def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
                   brain: CallBrain, contact_phone: str = "") -> dict[str, Any]:
-    """Write the end-of-call record: outcome, summary, cost; honour do-not-call."""
+    """Write the end-of-call record. What must never be lost comes first (do-not-call, the
+    outcome, moving the campaign on); each later step may fail without taking the others with it."""
     st = brain.state
+    before = store.get_call(call_id) or {}
+    if st.do_not_call and contact_phone and not before.get("test"):
+        store.add_dnc(contact_phone, "asked on call")
+
+    def attempt(what: str, step: Any) -> Any:
+        try:
+            return step()
+        except Exception:  # noqa: BLE001 - the rest of the write-up still has to happen
+            _log.exception("call %s write-up: could not %s", call_id, what)
+            return None
+
     minutes = session.duration_s / 60.0
     cost = (session.cost_estimate() if hasattr(session, "cost_estimate")
             else round(minutes * float((cfg.voip or {}).get("cost_per_minute", 0.0)), 4))
     outcome = st.outcome or ("callback" if st.callback else
                              "transfer_failed" if st.transfer_failed else "abandoned")
     summary = st.summary or (f"Callback requested: {st.callback}" if st.callback else "")
-    fields_report = brain.fields.report() if getattr(brain, "fields", None) is not None else None
+    fields_report = (attempt("read the recorded fields", brain.fields.report)
+                     if getattr(brain, "fields", None) is not None else None)
     if fields_report is not None and outcome != "voicemail":     # nobody to ask on a machine
         bits = [f"{k}={v}" for k, v in fields_report["values"].items()]
         if fields_report["missing_required"]:
@@ -716,82 +729,90 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
     if blocked:
         summary = (summary + f" | Guard: {blocked} sentence(s) with an unconfirmed figure replaced").strip(" |")
     store.end_call(call_id, outcome=outcome, summary=summary, cost=cost)
+    call = store.get_call(call_id) or {}
+    test = bool(call.get("test"))
+    brief = call.get("brief") if isinstance(call.get("brief"), dict) else {}
+    in_campaign = bool(brief.get("campaign_item_id")) and not test
+    if in_campaign:         # the campaign item carries the retry / callback, not scheduled_callbacks
+        attempt("move the campaign on", lambda: get_service().dialler.call_finished(
+            cfg, brief, outcome, call_id, st.callback_at if st.callback_who == "ai" else ""))
+    if brief.get("manual_lock"):                   # a manual call's CRM dial lock ends with the call
+        attempt("release the dial lock", lambda: _release_soon(cfg, brief))
+
     values = (fields_report or {}).get("values") or {}
     given = next((str(values[k]) for k in ("caller_name", "candidate_name", "full_name", "name")
                   if values.get(k)), "")
-    store.set_call_cdr(call_id, caller_name=given or None, end_reason=end_reason(session, st))
-    try:                                # the debug view's record of the call (voip/debug.py)
+    attempt("save the call details", lambda: store.set_call_cdr(
+        call_id, caller_name=given or None, end_reason=end_reason(session, st)))
+    if contact_phone and not test and not st.do_not_call:
+        attempt("schedule the callback",
+                lambda: _schedule_callback(store, call_id, st, brief, contact_phone, outcome, in_campaign))
+    if call.get("contact_id") and not test:        # a test call never changes customer records
+        status = {"do_not_call": "do_not_call", "interested": "interested",
+                  "not_interested": "not_interested", "callback": "callback"}.get(outcome)
+        if status or st.callback:
+            attempt("update the contact", lambda: store.update_contact_status(
+                call["contact_id"], status or "callback", st.callback))
+    keep_days = float(((cfg.voip or {}).get("recording") or {}).get("retention_days", 90))
+
+    def save_debug() -> None:                      # the debug view's record of the call (voip/debug.py)
         from xplogent.voip import debug
 
         debug.save(store, call_id, session)
-        store.prune_call_debug(float(((cfg.voip or {}).get("recording") or {}).get("retention_days", 90)))
-    except Exception:  # noqa: BLE001 - diagnostics must never break the call record
-        _log.exception("could not save the call's debug trace")
-    if getattr(session, "recorder", None) is not None:
+        store.prune_call_debug(keep_days)
+
+    def save_recording() -> None:
         from xplogent.voip.recording import prune
 
         path = session.recorder.close()
         if path:
             store.set_call_recording(call_id, str(path))
-        prune(float(((cfg.voip or {}).get("recording") or {}).get("retention_days", 90)))
+        prune(keep_days)
+    attempt("save the debug trace", save_debug)
+    if getattr(session, "recorder", None) is not None:
+        attempt("save the recording", save_recording)
+    if not test:
+        attempt("check the speech services", lambda: alerts.session_result(session.turn_timings))
+    result = {"call_id": call_id, "outcome": outcome, "cost": cost, "fields": fields_report,
+              "latency_ms": session.latencies_ms, **({"test": True} if test else {})}
+    # Post-call CRM push (Part 3a): fire-and-forget, retried in crm.deliver; a CRM outage never
+    # blocks or loses the call record. Never for an uploaded list.
+    if crm_enabled(cfg) and not brief.get("no_crm"):
+        from xplogent.voip.crm import queue_summary
+
+        payload = build_payload(cfg, store, call_id, result, brain, session)
+        queue_summary(cfg, store, call_id, payload)          # stored first: the outbox retries it
+    return result
+
+
+def _schedule_callback(store: Store, call_id: int, st: Any, brief: dict[str, Any], phone: str,
+                       outcome: str, in_campaign: bool) -> None:
+    """The callback agreed on this call: placed by us at its exact time, or put on the list for
+    a person. A campaign's own timed callback is kept on its item instead."""
+    from datetime import datetime
+
+    if not st.callback:
+        return
     call = store.get_call(call_id) or {}
-
-    def _deliver(result: dict[str, Any]) -> dict[str, Any]:
-        # Post-call CRM push (Part 3a): fire-and-forget, retried in crm.deliver;
-        # a CRM outage never blocks or loses the call record. Never for an uploaded list.
-        if crm_enabled(cfg) and not ((call.get("brief") or {}).get("no_crm")):
-            from xplogent.voip.crm import queue_summary
-
-            payload = build_payload(cfg, store, call_id, result, brain, session)
-            queue_summary(cfg, store, call_id, payload)      # stored first: the outbox retries it
-        return result
-    if not call.get("test"):
-        alerts.session_result(session.turn_timings)
-    campaign_brief = call.get("brief") if isinstance(call.get("brief"), dict) else {}
-    if campaign_brief.get("manual_lock"):          # a manual call's CRM dial lock ends with the call
-        _release_soon(cfg, campaign_brief)
-    if campaign_brief.get("campaign_item_id") and not call.get("test"):
-        # A campaign call: the campaign item carries the retry / callback, not scheduled_callbacks.
-        get_service().dialler.call_finished(cfg, campaign_brief, outcome, call_id,
-                                            st.callback_at if st.callback_who == "ai" else "")
-    elif st.callback_at and st.callback_who == "ai" and not call.get("test") and contact_phone \
-            and outcome in ("callback",):
-        # We promised to call back at an exact time: the callback runner places that call.
-        from datetime import datetime
-
-        via = "extension" if call.get("line") == "extension" else (
-            "sip" if call.get("transport") == "sip" else "telnyx")
-        brief = {k: val for k, val in (call.get("brief") or {}).items() if k not in _LOCK_KEYS}
-        note = st.callback_note or st.summary
-        brief["callback_note"] = f"They asked us to call back {st.callback}." + (f" ({note[:200]})" if note else "")
-        store.add_scheduled_callback(call_id, contact_phone, datetime.fromisoformat(st.callback_at).timestamp(),
-                                     via=via, spoken=st.callback, note=note[:300], brief=brief)
-    if st.callback_who == "recruiter" and st.callback and not call.get("test") and contact_phone:
-        # A person must ring them: the callback list is the hand-over (we never dial these).
-        from datetime import datetime
-
-        via = "extension" if call.get("line") == "extension" else (
-            "sip" if call.get("transport") == "sip" else "telnyx")
-        at = datetime.fromisoformat(st.callback_at).timestamp() if st.callback_at else time.time()
-        who_name = str(call.get("caller_name") or call.get("contact_name")
-                       or ((call.get("brief") or {}).get("candidate") or {}).get("name") or "")
-        store.add_scheduled_callback(call_id, contact_phone, at, via=via, spoken=st.callback,
-                                     note=(st.callback_note or st.summary or "")[:300],
-                                     brief={k: val for k, val in (call.get("brief") or {}).items()
-                                            if k not in _LOCK_KEYS},
-                                     who="recruiter", name=who_name)
-    if call.get("test"):        # a test call never changes customer records
-        return _deliver({"call_id": call_id, "outcome": outcome, "cost": cost, "test": True,
-                         "fields": fields_report, "latency_ms": session.latencies_ms})
-    if st.do_not_call and contact_phone:
-        store.add_dnc(contact_phone, "asked on call")
-    if call.get("contact_id"):
-        status = {"do_not_call": "do_not_call", "interested": "interested",
-                  "not_interested": "not_interested", "callback": "callback"}.get(outcome)
-        if status or st.callback:
-            store.update_contact_status(call["contact_id"], status or "callback", st.callback)
-    return _deliver({"call_id": call_id, "outcome": outcome, "cost": cost,
-                     "fields": fields_report, "latency_ms": session.latencies_ms})
+    via = "extension" if call.get("line") == "extension" else (
+        "sip" if call.get("transport") == "sip" else "telnyx")
+    kept = {k: val for k, val in brief.items() if k not in _LOCK_KEYS}
+    note = st.callback_note or st.summary or ""
+    at = datetime.fromisoformat(st.callback_at).timestamp() if st.callback_at else time.time()
+    if st.callback_at and st.callback_who != "recruiter":
+        if in_campaign or outcome != "callback":
+            return
+        kept["callback_note"] = f"They asked us to call back {st.callback}." + (f" ({note[:200]})" if note else "")
+        store.add_scheduled_callback(call_id, phone, at, via=via, spoken=st.callback, note=note[:300], brief=kept)
+        return
+    # A person must ring them: a recruiter callback, or one without an exact time ("next week"),
+    # which the agent said a recruiter will arrange. The callback list is the hand-over.
+    if st.callback_who != "recruiter" and outcome in ("not_interested", "no_job", "wrong_person"):
+        return
+    name = str(call.get("caller_name") or call.get("contact_name")
+               or (brief.get("candidate") or {}).get("name") or "")
+    store.add_scheduled_callback(call_id, phone, at, via=via, spoken=st.callback, note=note[:300],
+                                 brief=kept, who="recruiter", name=name)
 
 
 def spend_today(cfg: Config) -> float:
@@ -1116,8 +1137,10 @@ class VoipService:
                 from xplogent.voip import warmup
 
                 warmup.sweep()                  # staged data of calls never answered (> 1 day)
+                with Store(load_config().db_path) as store:
+                    store.prune_deleted_calls()
             except Exception:  # noqa: BLE001
-                _log.exception("staging sweep failed")
+                _log.exception("clean-up sweep failed")
 
     # -- live calls -----------------------------------------------------------------------
     def live_by_ref(self, ref: str) -> LiveCall | None:

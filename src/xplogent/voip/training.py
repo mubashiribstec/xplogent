@@ -261,14 +261,14 @@ def transcribe_recording(path: Path, *, layout: str = "agent-left", model: str =
 
 # ── knowledge base ───────────────────────────────────────────────────────────
 async def _add_document(store: Store, embedder, title: str, source: str,
-                        pieces: list[str]) -> tuple[int | None, int]:
+                        pieces: list[str], content: str = "") -> tuple[int | None, int]:
     pieces = [p for p in pieces if p.strip()]
     if not pieces:
         return None, 0
     digest = hashlib.sha256("\n\x00".join(pieces).encode("utf-8", "replace")).hexdigest()
     if store.doc_exists(digest):
         return None, 0                              # same content already in the knowledge base
-    doc_id = store.add_document(source, title, digest)
+    doc_id = store.add_document(source, title, digest, content)
     vecs = await embedder.embed(pieces)
     for i, piece in enumerate(pieces):
         store.add_chunk(doc_id, i, piece, vecs[i] if i < len(vecs) else [])
@@ -313,7 +313,8 @@ async def process_item(item_id: int, *, cfg: Config | None = None,
                 model=model, language=lang, progress=report)
             if not transcript.strip():
                 raise ValueError("no speech found in the recording")
-            pieces = chunk_text(f"Call recording {item['filename']}\n\n{transcript}")
+            content = f"Call recording {item['filename']}\n\n{transcript}"
+            pieces = chunk_text(content)
         elif kind == "qa":
             text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
             pairs = parse_qa_csv(text)
@@ -322,18 +323,18 @@ async def process_item(item_id: int, *, cfg: Config | None = None,
             pieces = [f"Q: {q}\nA: {a}" for q, a in pairs]
             if found := secret_in_text("\n".join(pieces)):
                 raise ValueError(f"it contains {found}: not added to the knowledge base")
-            transcript = "\n\n".join(pieces)
+            transcript = content = "\n\n".join(pieces)
         else:
             text = await asyncio.to_thread(read_text, path)
             if not text.strip():
                 raise ValueError("no text found in the file (a scanned PDF needs OCR first)")
             if found := secret_in_text(text):
                 raise ValueError(f"it contains {found}: not added to the knowledge base")
-            pieces = chunk_text(text)
+            pieces, content = chunk_text(text), text
             transcript = text[:200_000]
         provider = make_provider(cfg.embedding_model)
         doc_id, chunks = await _add_document(store, Embedder(provider), title,
-                                             f"voip-training:{item_id}", pieces)
+                                             f"voip-training:{item_id}", pieces, content)
         store.update_training_item(item_id, status="done", progress=1.0, transcript=transcript,
                                    doc_id=doc_id, chunks=chunks,
                                    error="" if doc_id else "already in the knowledge base")

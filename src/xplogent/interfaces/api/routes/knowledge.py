@@ -34,17 +34,18 @@ async def list_docs() -> dict:
 
 @router.get("/docs/{doc_id:int}")
 async def get_doc(doc_id: int):
-    """One document's full text (its chunks joined in order), for viewing and editing."""
-    from xplogent.core.rag import doc_kind
+    """One document's full text, for viewing and editing."""
+    from xplogent.core.rag import doc_kind, join_pieces
 
     with Store(load_config().db_path) as store:
         doc = store.get_document(doc_id)
     if doc is None:
         return JSONResponse({"ok": False, "error": "no such document"}, status_code=404)
     pieces = doc.pop("pieces")
+    text = doc.pop("content") or join_pieces(pieces)
     doc.pop("hash", None)
     doc["kind"] = doc_kind(str(doc.get("source") or ""), str(doc.get("title") or ""))
-    return {"ok": True, "document": doc, "text": "\n\n".join(pieces), "pieces": pieces}
+    return {"ok": True, "document": doc, "text": text, "pieces": pieces}
 
 
 @router.put("/docs/{doc_id:int}")

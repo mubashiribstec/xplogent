@@ -888,6 +888,7 @@ def _delete_calls(ids: list[int]) -> dict:
     wanted = [int(i) for i in ids]
     refused = [i for i in wanted if i in live]
     with Store(load_config().db_path) as store:
+        unsent = store.unsent_calls([i for i in wanted if i not in live])
         gone = store.delete_calls([i for i in wanted if i not in live])
     base = recordings_dir().resolve()
     for row in gone:
@@ -895,7 +896,7 @@ def _delete_calls(ids: list[int]) -> dict:
         with contextlib.suppress(OSError):
             if path is not None and path.is_file() and base in path.resolve().parents:
                 path.unlink()
-    return {"deleted": [r["id"] for r in gone], "refused_live": refused}
+    return {"deleted": [r["id"] for r in gone], "refused_live": refused, "kept_unsent": unsent}
 
 
 @router.delete("/voip/calls/{call_id}")
@@ -903,6 +904,9 @@ async def voip_call_delete(call_id: int):
     res = _delete_calls([call_id])
     if res["refused_live"]:
         return JSONResponse({"ok": False, "error": "this call is still going on: end it first"}, status_code=409)
+    if res["kept_unsent"]:
+        return JSONResponse({"ok": False, "error": "this call's summary hasn't reached the CRM yet: it is sent "
+                                                   "again automatically, delete the call after that"}, status_code=409)
     if not res["deleted"]:
         return JSONResponse({"ok": False, "error": "no such call"}, status_code=404)
     deps.audit_event("voip_call_delete", target=str(call_id), risk="high")

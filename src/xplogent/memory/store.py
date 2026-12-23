@@ -275,6 +275,18 @@ CREATE TABLE IF NOT EXISTS campaign_items (
     UNIQUE(campaign_id, applicant_id)
 );
 CREATE INDEX IF NOT EXISTS idx_items_due ON campaign_items(campaign_id, state, next_at);
+-- What the calling limits need to remember about a deleted call (erased after 8 days).
+CREATE TABLE IF NOT EXISTS deleted_calls (
+    id INTEGER PRIMARY KEY,
+    to_number TEXT DEFAULT '',
+    campaign_id INTEGER,
+    campaign_item_id INTEGER,
+    applicant_id INTEGER,
+    test INTEGER DEFAULT 0,
+    transport TEXT DEFAULT '',
+    cost REAL DEFAULT 0,
+    started_at REAL
+);
 CREATE TABLE IF NOT EXISTS campaign_uploads (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_id INTEGER,
@@ -306,7 +318,8 @@ _MIGRATIONS = [
     ("campaigns", "opening", "TEXT DEFAULT ''"),       # the first line ("Good {time_of_day}, may I speak with…")
     ("campaigns", "max_sentences", "INTEGER DEFAULT 0"),
     ("campaigns", "faq", "TEXT DEFAULT '[]'"),          # the campaign's own questions and answers
-    ("campaign_items", "upload_id", "INTEGER"),         # which upload added it (campaign_uploads)   # 0 = no cap (short replies, follow the script)
+    ("campaign_items", "upload_id", "INTEGER"),         # which upload added it (campaign_uploads)
+    ("documents", "content", "TEXT DEFAULT ''"),        # the text as written (chunks overlap; '' = older)   # 0 = no cap (short replies, follow the script)
     ("scheduled_callbacks", "who", "TEXT DEFAULT 'ai'"),   # ai (dialled for us) | recruiter (a person dials)
     ("scheduled_callbacks", "name", "TEXT DEFAULT ''"),
     ("scheduled_callbacks", "due_at", "REAL"),            # the agreed time, kept while a retry waits
@@ -811,10 +824,10 @@ class Store:
         rows = self._query("SELECT id FROM documents WHERE hash=?", (content_hash,))
         return int(rows[0]["id"]) if rows else None
 
-    def add_document(self, source: str, title: str, content_hash: str) -> int:
+    def add_document(self, source: str, title: str, content_hash: str, content: str = "") -> int:
         cur = self._write(
-            "INSERT INTO documents (source, title, hash, chunks, created_at) VALUES (?,?,?,0,?)",
-            (source, title, content_hash, time.time()),
+            "INSERT INTO documents (source, title, hash, content, chunks, created_at) VALUES (?,?,?,?,0,?)",
+            (source, title, content_hash, content, time.time()),
         )
         return int(cur.lastrowid)
 
@@ -899,22 +912,25 @@ class Store:
         return rows[0]["title"] or rows[0]["source"] or f"doc {doc_id}"
 
     def get_document(self, doc_id: int) -> dict[str, Any] | None:
-        """A document with its chunks in order (and their text joined)."""
-        rows = self._query("SELECT id, source, title, hash, chunks, created_at FROM documents WHERE id=?", (doc_id,))
+        """A document: its text as written (``content``, "" for older ones) and its chunks in order."""
+        rows = self._query("SELECT id, source, title, hash, content, chunks, created_at FROM documents WHERE id=?",
+                           (doc_id,))
         if not rows:
             return None
         d = dict(rows[0])
+        d["content"] = d.get("content") or ""
         d["pieces"] = [r["content"] for r in self._query(
             "SELECT content FROM doc_chunks WHERE doc_id=? ORDER BY ord, id", (doc_id,))]
         return d
 
     def replace_document(self, doc_id: int, title: str, digest: str,
-                         pieces: list[str], vectors: list[list[float]]) -> None:
+                         pieces: list[str], vectors: list[list[float]], content: str = "") -> None:
         """New text for a document (an edit): its chunks are replaced and re-indexed."""
         self._write("DELETE FROM doc_chunks WHERE doc_id=?", (doc_id,))
         if self._fts:
             self._write("DELETE FROM doc_chunks_fts WHERE doc_id=?", (doc_id,))
-        self._write("UPDATE documents SET title=?, hash=?, chunks=0 WHERE id=?", (title, digest, doc_id))
+        self._write("UPDATE documents SET title=?, hash=?, content=?, chunks=0 WHERE id=?",
+                    (title, digest, content, doc_id))
         for i, piece in enumerate(pieces):
             self.add_chunk(doc_id, i, piece, vectors[i] if i < len(vectors) else [])
         self._bump_chunks()
@@ -924,6 +940,8 @@ class Store:
         self._write("DELETE FROM documents WHERE id=?", (doc_id,))
         if self._fts:
             self._write("DELETE FROM doc_chunks_fts WHERE doc_id=?", (doc_id,))
+        # A training item keeps its upload, but no longer links to a document that is gone.
+        self._write("UPDATE training_items SET doc_id=NULL, chunks=0 WHERE doc_id=?", (doc_id,))
         self._bump_chunks()
 
     # -- usage accounting (analytics) ------------------------------------------
@@ -1154,13 +1172,13 @@ class Store:
     def spend_since(self, since: float) -> float:
         """Estimated cost of calls (test calls included, demo data not) started since ``since``."""
         row = self._query("SELECT COALESCE(SUM(cost), 0) FROM calls WHERE started_at>=? AND demo=0", (since,))
-        return round(float(row[0][0] or 0), 4)
+        return round(float(row[0][0] or 0) + float(self._deleted("SUM(cost)", "1=1", since)), 4)
 
     def count_test_calls_since(self, since: float) -> int:
         """Test calls on a phone line (browser test calls don't dial anyone)."""
         rows = self._query("SELECT COUNT(*) FROM calls WHERE test=1 AND started_at>=? AND transport<>'browser'",
                            (since,))
-        return int(rows[0][0])
+        return int(rows[0][0]) + self._deleted("COUNT(*)", "test=1 AND transport<>'browser'", since)
 
     # -- TPS screening cache (voip/compliance.py) ---------------------------------------
     def tps_cached(self, phone: str, since: float) -> dict[str, Any] | None:
@@ -1249,7 +1267,7 @@ class Store:
         rows = self._query("SELECT COUNT(*) FROM calls WHERE started_at>=? AND json_extract("
                            "CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, '$.campaign_item_id')=?",
                            (since, int(item_id)))
-        return int(rows[0][0])
+        return int(rows[0][0]) + self._deleted("COUNT(*)", "campaign_item_id=?", since, int(item_id))
 
     def campaign_dials_to_number_since(self, phone: str, since: float) -> int:
         """Campaign dials (any campaign) to this number since ``since``: the daily cap is per
@@ -1257,7 +1275,14 @@ class Store:
         rows = self._query("SELECT COUNT(*) FROM calls WHERE test=0 AND started_at>=? AND to_number=? "
                            "AND json_extract(CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, "
                            "'$.campaign_item_id') IS NOT NULL", (since, phone))
-        return int(rows[0][0])
+        return int(rows[0][0]) + self._deleted(
+            "COUNT(*)", "test=0 AND campaign_item_id IS NOT NULL AND to_number=?", since, phone)
+
+    def _deleted(self, what: str, where: str, since: float, *args: Any) -> Any:
+        """The same count over calls whose records were deleted: deleting history must not let
+        anyone be rung more often, or let a campaign spend more, than the limits allow."""
+        rows = self._query(f"SELECT {what} FROM deleted_calls WHERE started_at>=? AND {where}", (since, *args))
+        return rows[0][0] or 0
 
     # -- uploads and list entries -------------------------------------------------------
     LIVE_ITEM_STATES = ("dialling", "in_call")
@@ -1359,12 +1384,14 @@ class Store:
         rows = self._query("SELECT COUNT(*) FROM calls WHERE test=0 AND started_at>=? "
                            "AND json_extract(CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, '$.applicant_id')=? "
                            "AND json_extract(CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, '$.campaign_id') IS NOT NULL", (since, applicant_id))
-        return int(rows[0][0])
+        return int(rows[0][0]) + self._deleted(
+            "COUNT(*)", "test=0 AND campaign_id IS NOT NULL AND applicant_id=?", since, applicant_id)
 
     def campaign_spend_since(self, campaign_id: int, since: float) -> float:
         rows = self._query("SELECT COALESCE(SUM(cost), 0) FROM calls WHERE test=0 AND started_at>=? "
                            "AND json_extract(CASE WHEN json_valid(brief) THEN brief ELSE '{}' END, '$.campaign_id')=?", (since, campaign_id))
-        return round(float(rows[0][0] or 0), 4)
+        gone = self._deleted("SUM(cost)", "test=0 AND campaign_id=?", since, campaign_id)
+        return round(float(rows[0][0] or 0) + float(gone), 4)
 
     def campaign_calls_since(self, campaign_id: int, since: float) -> int:
         rows = self._query("SELECT COUNT(*) FROM calls WHERE started_at>=? "
@@ -1542,18 +1569,50 @@ class Store:
 
     def delete_calls(self, ids: list[int]) -> list[dict[str, Any]]:
         """Delete call records: the row, transcript, diagnostics and campaign links. Returns the
-        deleted rows (id, recording path) so the caller can remove recording files."""
+        deleted rows (id, recording path) so the caller can remove recording files.
+
+        What the calling limits count (who was rung when, for which campaign, at what cost) is
+        kept apart for 8 days. A call whose summary is still on its way to the CRM is left alone
+        (see :meth:`unsent_calls`)."""
+        self.prune_deleted_calls()
         gone: list[dict[str, Any]] = []
-        for call_id in {int(i) for i in ids}:
-            rows = self._query("SELECT id, recording FROM calls WHERE id=?", (call_id,))
+        waiting = set(self.unsent_calls(ids))
+        for call_id in {int(i) for i in ids} - waiting:
+            rows = self._query("SELECT id, recording, to_number, brief, test, demo, transport, cost, started_at "
+                               "FROM calls WHERE id=?", (call_id,))
             if not rows:
                 continue
+            row = _without_payload(dict(rows[0]))
+            brief = row["brief"] if isinstance(row["brief"], dict) else {}
+            if not row["demo"] and float(row["started_at"] or 0) > time.time() - self.DELETED_KEEP_S:
+                self._write("INSERT OR REPLACE INTO deleted_calls (id, to_number, campaign_id, campaign_item_id, "
+                            "applicant_id, test, transport, cost, started_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                            (call_id, row["to_number"], brief.get("campaign_id"), brief.get("campaign_item_id"),
+                             brief.get("applicant_id"), int(row["test"] or 0), row["transport"] or "",
+                             float(row["cost"] or 0), row["started_at"]))
             self._write("DELETE FROM call_turns WHERE call_id=?", (call_id,))
             self._write("DELETE FROM call_debug WHERE call_id=?", (call_id,))
             self._write("UPDATE campaign_items SET last_call_id=NULL WHERE last_call_id=?", (call_id,))
             self._write("DELETE FROM calls WHERE id=?", (call_id,))
             gone.append({"id": call_id, "recording": str(rows[0]["recording"] or "")})
         return gone
+
+    DELETED_KEEP_S = 8 * 86400                 # the longest limit looks back 7 days
+
+    def prune_deleted_calls(self, now: float | None = None) -> None:
+        """Erase the limits' trace of deleted calls once no limit looks back that far."""
+        self._write("DELETE FROM deleted_calls WHERE started_at<?",
+                    ((time.time() if now is None else now) - self.DELETED_KEEP_S,))
+
+    def unsent_calls(self, ids: list[int]) -> list[int]:
+        """Those of ``ids`` whose summary the CRM hasn't got yet but will be sent again: deleting
+        one would lose it (perhaps a "do not call")."""
+        out = []
+        for call_id in {int(i) for i in ids}:
+            if self._query("SELECT 1 FROM calls WHERE id=? AND test=0 AND demo=0 AND crm_payload<>'' AND "
+                           "crm_status IN ('pending','sending','retrying','failed') AND crm_next_at>0", (call_id,)):
+                out.append(call_id)
+        return sorted(out)
 
     def test_call_ids(self) -> list[int]:
         return [int(r[0]) for r in self._query("SELECT id FROM calls WHERE test=1")]

@@ -60,6 +60,29 @@ def chunk_text(text: str, size: int = 3200, overlap: int = 400) -> list[str]:
     return out or ([text.strip()] if text.strip() else [])
 
 
+def join_pieces(pieces: list[str], size: int = 3200, overlap: int = 400) -> str:
+    """The text :func:`chunk_text` was given, from its pieces: consecutive pieces share up to
+    ``overlap`` characters, which must appear once (documents stored before their text was)."""
+    out = pieces[0] if pieces else ""
+    for prev, piece in zip(pieces, pieces[1:], strict=False):
+        shared = out[-overlap:].lstrip()
+        if shared and piece.startswith(shared + "\n\n"):
+            out += piece[len(shared):]
+        elif len(prev) == size:                   # one very long paragraph, cut to size
+            out += piece
+        else:
+            out += "\n\n" + piece
+    return out
+
+
+def qa_pieces(text: str) -> list[str]:
+    """An answer sheet ("Q: …" / "A: …" pairs) as one piece per pair; [] when it isn't one."""
+    if not text.lstrip().startswith("Q:"):
+        return []
+    pairs = [p.strip() for p in re.split(r"(?m)^(?=Q:)", text.replace("\r\n", "\n")) if p.strip()]
+    return pairs if all(re.search(r"(?m)^A:", p) for p in pairs) else []
+
+
 # Never ingest credentials into the searchable knowledge base (they could then be read
 # back through search/export, or quoted to a caller by the phone agent).
 _SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store"}
@@ -178,7 +201,7 @@ async def ingest_path(store, embedder: Embedder, path: str) -> dict[str, Any]:
             skipped += 1
             continue
         store.delete_stale_documents(str(fp), h)  # an edited file replaces its old version
-        doc_id = store.add_document(str(fp), fp.name, h)
+        doc_id = store.add_document(str(fp), fp.name, h, text)
         pieces = chunk_text(text)
         vecs = await embedder.embed(pieces)
         for i, (piece, vec) in enumerate(zip(pieces, vecs, strict=False)):
@@ -202,8 +225,8 @@ async def ingest_text(store, embedder: Embedder, content: str, title: str = "pas
     h = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()
     if store.doc_exists(h):
         return {"ok": True, "ingested": [], "skipped": 1, "chunks": 0}
-    doc_id = store.add_document(source or title, title, h)
-    pieces = pieces or chunk_text(content)
+    doc_id = store.add_document(source or title, title, h, content)
+    pieces = pieces or qa_pieces(content) or chunk_text(content)
     vecs = await embedder.embed(pieces)
     for i, (piece, vec) in enumerate(zip(pieces, vecs, strict=False)):
         store.add_chunk(doc_id, i, piece, vec)
@@ -227,10 +250,10 @@ async def replace_text(store, embedder: Embedder, doc_id: int, title: str, conte
     """An edited document: checked like new text, then re-chunked and re-embedded."""
     if problem := check_text(content, title):
         return {"ok": False, "error": problem}
-    pieces = chunk_text(content)
+    pieces = qa_pieces(content) or chunk_text(content)
     vecs = await embedder.embed(pieces)
     digest = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()
-    store.replace_document(doc_id, title or "untitled", digest, pieces, vecs)
+    store.replace_document(doc_id, title or "untitled", digest, pieces, vecs, content)
     return {"ok": True, "chunks": len(pieces)}
 
 
