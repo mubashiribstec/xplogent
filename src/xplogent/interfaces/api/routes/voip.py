@@ -18,6 +18,8 @@ from xplogent.interfaces.api import deps
 from xplogent.interfaces.api.security import token_matches
 from xplogent.memory.store import Store
 
+# Pages that only read the database are plain ``def``: FastAPI runs them on a worker thread, so a
+# slow query never holds up the event loop that carries the calls' audio.
 router = APIRouter()
 
 
@@ -249,7 +251,7 @@ def _campaign_view(store, c: dict, cfg) -> dict:
 
 
 @router.get("/voip/campaigns")
-async def voip_campaigns() -> dict:
+def voip_campaigns() -> dict:
     cfg = load_config()
     with Store(cfg.db_path) as store:
         rows = [_campaign_view(store, c, cfg) for c in store.list_campaigns()]
@@ -342,7 +344,7 @@ async def voip_campaign_upload(campaign_id: int, request: Request, file: UploadF
 
 
 @router.get("/voip/campaigns/{campaign_id}/uploads")
-async def voip_campaign_uploads(campaign_id: int) -> dict:
+def voip_campaign_uploads(campaign_id: int) -> dict:
     """Every list uploaded to this campaign: file, when, and what it added."""
     with Store(load_config().db_path) as store:
         return {"uploads": store.list_uploads(campaign_id)}
@@ -425,7 +427,7 @@ async def voip_campaign_test_call(campaign_id: int, body: dict) -> dict:
 
 
 @router.get("/voip/campaigns/{campaign_id}")
-async def voip_campaign(campaign_id: int, limit: int = 200) -> dict:
+def voip_campaign(campaign_id: int, limit: int = 200) -> dict:
     limit = max(1, min(int(limit), 2000))
     cfg = load_config()
     with Store(cfg.db_path) as store:
@@ -520,7 +522,7 @@ async def voip_campaigns_stop_all(body: dict | None = None) -> dict:
 
 
 @router.get("/voip/callbacks")
-async def voip_callbacks(limit: int = 50) -> dict:
+def voip_callbacks(limit: int = 50) -> dict:
     """Callbacks the agent promised: the AI places its own at the agreed time; a recruiter's
     (``who: recruiter``) is for a person to dial by hand."""
     limit = max(1, min(int(limit), 500))
@@ -785,7 +787,7 @@ async def voip_voice_agent_test() -> dict:
 
 
 @router.get("/voip/calls")
-async def voip_calls(limit: int = 100) -> dict:
+def voip_calls(limit: int = 100) -> dict:
     limit = max(1, min(int(limit), 1000))
     with Store(load_config().db_path) as store:
         out = store.list_calls(limit)
@@ -798,9 +800,10 @@ def _cdr_filters(request: Request) -> dict:
 
     def num(key: str) -> float | None:
         try:
-            return float(p[key]) if p.get(key) not in (None, "") else None
+            value = float(p[key]) if p.get(key) not in (None, "") else None
         except ValueError:
             return None
+        return value if value is not None and abs(value) < 1e15 else None      # not nan or infinity
 
     camp = num("campaign_id")
     return {"q": p.get("q", ""), "direction": p.get("direction", ""), "outcome": p.get("outcome", "")[:40],
@@ -811,7 +814,7 @@ def _cdr_filters(request: Request) -> dict:
 
 
 @router.get("/voip/cdr")
-async def voip_cdr(request: Request, page: int = 1, per_page: int = 50) -> dict:
+def voip_cdr(request: Request, page: int = 1, per_page: int = 50) -> dict:
     """The CDR report: every AI call, searchable and filterable, with totals."""
     page, per_page = max(1, min(int(page), 100_000)), max(1, min(int(per_page), 500))
     per_page = max(10, min(int(per_page), 200))
@@ -871,7 +874,7 @@ async def voip_cdr_csv(request: Request):
 
 
 @router.get("/voip/calls/{call_id}")
-async def voip_call(call_id: int) -> dict:
+def voip_call(call_id: int) -> dict:
     with Store(load_config().db_path) as store:
         out = store.get_call(call_id)
     return {"call": out}
@@ -951,12 +954,16 @@ async def voip_call_to_training(call_id: int):
         if not turns:
             return JSONResponse({"ok": False, "error": "this call has no transcript"}, status_code=400)
         when = datetime.fromtimestamp(float(call.get("started_at") or 0)).strftime("%Y-%m-%d %H:%M")
+        if there := next((i for i in store.list_training_items()
+                          if i["kind"] == "call" and i["filename"].startswith(f"Call {call_id} ")), None):
+            return {"ok": True, "item_id": there["id"], "already": True}        # clicked twice
         lines = [f"Call {call_id} ({call.get('direction', '')}, {when}), outcome: {call.get('outcome') or '-'}", ""]
         lines += [f"{'Agent' if t.get('speaker') == 'agent' else 'Caller'}: {t.get('text', '')}" for t in turns]
         folder = training.training_dir()
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"call-{call_id}-{int(time.time())}.txt"
-        path.write_text("\n".join(lines), encoding="utf-8")
+        # Every later call can quote what is learnt here: not who this person was.
+        path.write_text(training.without_personal_details("\n".join(lines), call), encoding="utf-8")
         item_id = store.add_training_item("call", f"Call {call_id} · {when}", str(path), path.stat().st_size)
     _kick_training()
     deps.audit_event("voip_call_to_training", target=str(call_id))
@@ -1002,7 +1009,7 @@ async def voip_call_debug_bundle(call_id: int):
 
 
 @router.get("/voip/contacts")
-async def voip_contacts(q: str = "", limit: int = 500) -> dict:
+def voip_contacts(q: str = "", limit: int = 500) -> dict:
     limit = max(1, min(int(limit), 5000))
     with Store(load_config().db_path) as store:
         out = store.list_contacts(limit, q)

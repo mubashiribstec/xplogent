@@ -449,11 +449,11 @@ function TestCampaign({ campaigns, initial, toast, onChange }: {
       </Card>
       {c && <Card title="What the agent says" description="Change the opening line, script and answers here and test again straight away: the next test (and every real call) uses them.">
         {c.source === "upload" ? (
-          <ScriptFields key={`${c.id}:${c.opening}:${(c.script ?? "").length}`} commit opening={c.opening || EXAMPLE_OPENING}
+          <ScriptFields key={c.id} commit opening={c.opening || EXAMPLE_OPENING}
             script={c.script ?? ""}
             onOpening={(v) => v.trim() !== (c.opening ?? "") && saveCampaign(c.id, { opening: v.trim() }, toast, onChange)}
             onScript={(v) => v.trim() !== (c.script ?? "") && saveCampaign(c.id, { script: v.trim() }, toast, onChange)} />
-        ) : <OpeningField key={`${c.id}:${c.opening}`} c={c} save={(b) => saveCampaign(c.id, b, toast, onChange)} />}
+        ) : <OpeningField key={c.id} c={c} save={(b) => saveCampaign(c.id, b, toast, onChange)} />}
         {c.opening_preview && <p className="small mt-2"><span className="dim">The first thing they hear:</span> <i>"{c.opening_preview}"</i></p>}
         {c.source === "upload" && !c.script && <p className="warn small">No script yet: write one above, or use the example on the campaign's card.</p>}
         <h4 className="mt-3 mb-0">Questions and answers</h4>

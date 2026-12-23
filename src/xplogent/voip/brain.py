@@ -380,6 +380,11 @@ async def preload_knowledge(brain: CallBrain, *, timeout: float = 1.5) -> list[s
 # Tools that only record facts: run as soon as the model asks, even on a reply the caller cut
 # off. The others act on the call (hang up, transfer, press keys, steer) and wait until everything
 # said before them has been heard.
+# The words that make a second round after end_call / transfer pointless.
+_GOODBYE = re.compile(r"\b(good ?bye|bye|take care|thank(s| you)|speak soon|all the best|have a (good|great|lovely|nice))\b",
+                      re.I)
+_HANDOVER = re.compile(r"\b(connect|transfer|put(ting)? you through|colleague|hold the line|hold on|one moment)", re.I)
+
 RECORD_TOOLS = frozenset({"log_outcome", "book_callback", "record_field", "lookup_customer"})
 _END = object()
 
@@ -835,6 +840,10 @@ class CallBrain:
                 queue.put_nowait(_RoundEnd(final_msg, results, go))
                 if not await go:                  # cut before the words before it were said
                     return
+                spoken = " ".join(said)
+                if (self.state.end and _GOODBYE.search(spoken)) or \
+                        (self.state.transfer and _HANDOVER.search(spoken)):
+                    return        # already said: another round is dead air, or a second goodbye
         except Exception as exc:  # noqa: BLE001 - handed to the speaking side, which raises it
             queue.put_nowait(_Failure(exc))
         finally:

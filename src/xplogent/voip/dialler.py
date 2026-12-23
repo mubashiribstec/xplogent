@@ -65,6 +65,7 @@ OUR_FAULT_WAIT_S = 900
 LINE_FAULT_WAIT_S = 900                  # the person goes to the back of the queue this long
 LINE_FAULT_HOLD_S = 60                   # and the campaign leaves the line alone for a minute
 LINE_FAULT_STRIKES = 3                   # refused this often while others go through: skip the number
+CALLBACK_LATE_S = 6 * 3600               # a promised callback this late goes to a person
 CHECK_RETRY_S = 300                      # a CRM / TPS check that gave no answer for one person
 
 
@@ -170,7 +171,10 @@ def campaign_brief(c: dict[str, Any], base: dict[str, Any] | None = None, *, tes
     """What a call from this campaign knows: the person (``base``), the campaign's limits and,
     for an uploaded list, its script, opening line, agent name and transfer number. Used for
     real dials and for tests (``test``: no campaign item, so nothing on the list changes)."""
-    b: dict[str, Any] = {**(base or {}), "campaign_id": c["id"],
+    # The person's brief is kept between tries: what the campaign says comes from the campaign as
+    # it is now, or a cleared opening line or an old rate of pay would live on in the retries.
+    kept = {k: v for k, v in (base or {}).items() if k not in ("opening", "agent_name", "faq", "campaign_script")}
+    b: dict[str, Any] = {**kept, "campaign_id": c["id"],
                          "max_call_seconds": int(c.get("max_call_seconds") or (240 if is_upload(c) else 480)),
                          "per_call_cost_cap": float(c.get("per_call_cost_cap") or 0)}
     if is_upload(c):
@@ -178,7 +182,7 @@ def campaign_brief(c: dict[str, Any], base: dict[str, Any] | None = None, *, tes
                  transfer_to=str(c.get("transfer_to") or ""), agent_name=str(c.get("agent_name") or ""),
                  opening=str(c.get("opening") or ""), max_sentences=int(c.get("max_sentences") or 0))
     else:
-        b.setdefault("sale", c.get("sale") or {})
+        b["sale"] = c.get("sale") or b.get("sale") or {}
         b.setdefault("sale_id", c.get("sale_id"))
         if str(c.get("opening") or "").strip():          # optional: else the identity line
             b.update(opening=str(c["opening"]), agent_name=str(c.get("agent_name") or ""))
@@ -249,11 +253,12 @@ class Dialler:
     async def tick(self, cfg: Config | None = None, now: float | None = None) -> dict[str, Any]:
         cfg = cfg or load_config()
         v = cfg.voip or {}
+        now = time.time() if now is None else now
+        self.hand_over_missed_callbacks(cfg, now)      # also while campaigns are off or stopped
         if not v.get("enabled"):
             return {"stopped": "the phone agent is off"}
         if (v.get("campaigns") or {}).get("stop_all"):
             return {"stopped": "Stop all is on"}
-        now = time.time() if now is None else now
         if self._busy.locked():
             return {"stopped": "previous tick still running"}
         async with self._busy:
@@ -268,6 +273,31 @@ class Dialler:
                     _log.exception("campaign %s failed", c["id"])
                     out[c["id"]] = f"error: {exc}"
             return out
+
+    def hand_over_missed_callbacks(self, cfg: Config, now: float) -> int:
+        """Callbacks agreed on campaign calls that are over 6 hours late (the campaign was switched
+        off, paused at its cap, the server was down…): a person gets them, with an alert."""
+        from xplogent.voip.callbacks import spoken
+
+        with Store(cfg.db_path) as store:
+            late = [it for it in store.waiting_callbacks()
+                    if now - float(it["brief"].get("callback_due") or it["next_at"]) > CALLBACK_LATE_S]
+            for it in late:
+                due = float(it["brief"].get("callback_due") or it["next_at"])
+                if store.is_dnc(it["phone"]):
+                    store.update_item(it["id"], {"state": "skipped", "skip_reason": "do-not-call list"})
+                    continue
+                store.update_item(it["id"], {"state": "done", "skip_reason": "callback missed: on the callback list "
+                                                                             "for a person"})
+                name = str(it.get("name") or (it["brief"].get("candidate") or {}).get("name") or "")
+                at = spoken(datetime.fromtimestamp(due, hours._zone(cfg.voip or {}, None)[0]))
+                store.add_scheduled_callback(int(it.get("last_call_id") or 0), it["phone"], due, spoken=at,
+                                             note="We promised to ring them back at this time and didn't.",
+                                             brief={k: v for k, v in it["brief"].items() if k != "lock_token"},
+                                             who="recruiter", name=name)
+                alerts.alert("campaign_callback_missed", f"A callback promised to {it['phone']} ({at}) was missed: "
+                             "its campaign wasn't calling. It is on the callback list: call them yourself.")
+        return len(late)
 
     async def _run_campaign(self, cfg: Config, c: dict[str, Any], now: float) -> str:
         v = cfg.voip or {}
@@ -496,6 +526,8 @@ class Dialler:
     async def _dial_upload_item(self, cfg: Config, c: dict[str, Any], item: dict[str, Any], now: float) -> str:
         """An uploaded contact: no CRM at all (no lookup, no dial lock). The local do-not-call
         list and TPS still apply, and nobody is rung more than twice in a calendar day."""
+        from xplogent.voip.service import is_test_number
+
         phone = item["phone"]
         v = cfg.voip or {}
         tz, _ = hours._zone(v, None)
@@ -505,7 +537,8 @@ class Dialler:
         with Store(cfg.db_path) as store:
             if store.is_dnc(phone):
                 return self._skip(cfg, item, "do-not-call list")
-            agreed = item.get("last_outcome") == "callback"       # a time the person asked for
+            # A time the person asked for, or your own extension / saved test number: no daily limit.
+            agreed = item.get("last_outcome") == "callback" or is_test_number(cfg, phone, c.get("line") or "")
             rung = max(store.item_dials_since(item["id"], today.timestamp()),
                        store.campaign_dials_to_number_since(phone, today.timestamp()))
             if not agreed and rung >= UPLOAD_DIALS_PER_DAY:
@@ -580,12 +613,13 @@ class Dialler:
             attempts = int(item["attempts"])
             fields: dict[str, Any] = {"last_outcome": outcome, "last_call_id": call_id}
             brief = {k: v for k, v in item["brief"].items()        # it got through: start those counts again
-                     if k not in ("our_faults", "line_faults", "line_fault_at")}
+                     if k not in ("our_faults", "line_faults", "line_fault_at", "callback_due")}
             if len(brief) != len(item["brief"]):
                 fields["brief"] = brief
             if outcome == "callback" and callback_at:
                 at = datetime.fromisoformat(callback_at)
-                fields.update(state="retry_wait", next_at=at.timestamp(), attempts=max(0, attempts - 1))
+                fields.update(state="retry_wait", next_at=at.timestamp(), attempts=max(0, attempts - 1),
+                              brief={**brief, "callback_due": at.timestamp()})
             elif outcome in RETRY_OUTCOMES and attempts < p["max_attempts"]:
                 gap = p["gaps_hours"][min(attempts - 1, len(p["gaps_hours"]) - 1)]
                 after = datetime.now().astimezone() + timedelta(hours=gap)

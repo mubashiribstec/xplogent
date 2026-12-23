@@ -350,6 +350,28 @@ async def process_item(item_id: int, *, cfg: Config | None = None,
         store.close()
 
 
+_NAMED = re.compile(r"\b((?:[Mm]y name is|[Mm]y name's|[Tt]his is|[Ii]t's|I'm|I am|[Ss]peaking with|[Ss]peak (?:with|to))\s+)"
+                    r"[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)?")
+
+
+def without_personal_details(text: str, call: dict[str, Any]) -> str:
+    """A call's transcript for training, without who the caller was: their name (as we know it,
+    or as they give it), phone numbers, emails, postcodes and dates of birth."""
+    from xplogent.voip.crm import redact_free_text
+
+    person = (call.get("brief") or {}).get("candidate") or {} if isinstance(call.get("brief"), dict) else {}
+    names = {str(n).strip() for n in (call.get("caller_name"), call.get("contact_name"), person.get("name"),
+                                      person.get("first_name")) if n}
+    parts = {p for n in names for p in re.split(r"\s+", n) if len(p) > 2}
+    text = redact_free_text(text)
+    for name in sorted(names | parts, key=len, reverse=True):
+        for form in {name, name.capitalize(), name.title()}:       # "Will" the person, not "will"
+            if form[:1].isupper():
+                text = re.sub(rf"\b{re.escape(form)}\b", "[name]", text)
+    text = _NAMED.sub(r"\1[name]", text)
+    return re.sub(r"\[name\](?:\s+\[name\])+", "[name]", text)
+
+
 def delete_item(store: Store, item_id: int) -> bool:
     item = store.get_training_item(item_id)
     if not item:

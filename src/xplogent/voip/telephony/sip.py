@@ -616,7 +616,7 @@ class SipTrunk(asyncio.DatagramProtocol):
                     with contextlib.suppress(ValueError):
                         offer = parse_sdp(req.body)
                         if offer.get("ip") and offer.get("port"):
-                            call.rtp.renegotiate(offer["ip"], int(offer["port"]))
+                            call.rtp.refresh(offer["ip"], int(offer["port"]))
                 self._reply(req, addr, 200, "OK", to_tag=call.local_tag,
                             body=build_sdp(self.contact_ip, call.rtp.port if call.rtp else 0,
                                            (call.rtp.pt,) if call.rtp else (PCMU,),
@@ -763,7 +763,7 @@ class SipTrunk(asyncio.DatagramProtocol):
         else:
             raise RuntimeError(f"no RTP port available ({last})")
         if sdp.get("ip") and sdp.get("port"):
-            rtp.remote = (sdp["ip"], int(sdp["port"]))
+            rtp.remote = rtp._sdp = (sdp["ip"], int(sdp["port"]))
         rtp.dtmf_pt = sdp.get("dtmf_pt")          # keypad events only if the offer has them
         return rtp
 

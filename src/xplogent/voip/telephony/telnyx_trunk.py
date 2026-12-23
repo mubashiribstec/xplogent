@@ -172,8 +172,9 @@ class TelnyxTrunk:
                 c = client()
                 self._spawn(self._act(c, c.answer(ccid)))
         elif ev["event"] == "call.answered":
+            placed = self.outbound.pop(ccid, None)             # a call we placed: what it is about
             info = {**self.by_call.get(ccid, ev), "call_control_id": ccid, "transport": "telnyx",
-                    **self.outbound.pop(ccid, {})}
+                    **(placed or {})}
             if self._blocked(cfg, info):
                 _log.warning("outbound call to a do-not-call number: hanging up")
                 c = client()
@@ -183,8 +184,7 @@ class TelnyxTrunk:
             self._remember(self.pending, token, info)
             base = str(v.get("public_url", "")).rstrip("/")
             ws_url = base.replace("https://", "wss://").replace("http://", "ws://") + f"/ws/telephony/{token}"
-            c = client()
-            self._spawn(self._act(c, c.start_stream(ccid, ws_url)))
+            self._spawn(self._start_stream(v, ccid, ws_url, token, placed))
         elif ev["event"] == "call.hangup":
             self.by_call.pop(ccid, None)
             self._seen_at.pop(ccid, None)
@@ -192,6 +192,24 @@ class TelnyxTrunk:
             if never_answered is not None and hasattr(self.service, "not_answered"):
                 self.service.not_answered(never_answered, f"Telnyx: {ev.get('hangup_cause') or 'not answered'}")
         return {"ok": True}
+
+    async def _start_stream(self, v: dict[str, Any], ccid: str, ws_url: str, token: str,
+                            placed: dict[str, Any] | None) -> None:
+        """Connect the answered call's audio. If that fails nobody would hear anything: hang up,
+        and count it as our fault, not the person's no-answer."""
+        c = self._client(v)
+        try:
+            await c.start_stream(ccid, ws_url)
+            return
+        except Exception:  # noqa: BLE001
+            _log.exception("telnyx audio stream did not start: hanging up")
+            self.pending.pop(token, None)
+            with contextlib.suppress(Exception):
+                await c.hangup(ccid)
+        finally:
+            await c.aclose()
+        if placed is not None and hasattr(self.service, "not_answered"):
+            self.service.not_answered(placed, "connection error: the call's audio stream could not start")
 
     @staticmethod
     async def _act(client: TelnyxClient, coro) -> None:

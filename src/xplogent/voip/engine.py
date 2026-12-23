@@ -236,6 +236,7 @@ class CallSession:
         self._pending = bytearray()
         self._turn_task: asyncio.Task | None = None
         self._speaking = False
+        self._deciding = False              # transcribing something said over our words
         self._speak_gen = 0                 # which _say owns the _speaking flag
         self._last_activity = time.time()
         self.transfer_pending = False
@@ -515,8 +516,10 @@ class CallSession:
                             # The reply finished while the caller spoke: a normal turn.
                             await self._begin_turn(pcm8k, stream)
                         else:
+                            self._deciding = True
                             await self._decide_barge_in(pcm8k, stream)
                     finally:
+                        self._deciding = False
                         self._release_playback()     # filler / held answer: the reply goes on
                     continue
                 await self._begin_turn(pcm8k, stream)
@@ -727,15 +730,20 @@ class CallSession:
         self._unanswered = ""
         await self._reply(text)
 
+    def _greet_first(self) -> None:
+        """Typed text or a key before the opening line: that line (with the AI disclosure) goes
+        first, the answer after it."""
+        if self._awaiting_hello:
+            if self._hello_task is not None and not self._hello_task.done():
+                self._hello_task.cancel()
+            self._play_greeting()
+
     async def on_text(self, text: str) -> None:
         """A caller turn that is already text (browser test calls)."""
         if self.finished.is_set() or not text.strip():
             return
         self._speech_end_at = time.time()
-        if self._awaiting_hello:                 # typed before the opening line: say it first
-            if self._hello_task is not None and not self._hello_task.done():
-                self._hello_task.cancel()
-            self._play_greeting()
+        self._greet_first()
         if self._speaking:
             await self._barge_in()
         self._run_turn(self._reply(text.strip()))
@@ -886,6 +894,7 @@ class CallSession:
         self._last_activity = time.time()
         self._idle_prompts = 0
         self.event("dtmf_in", digit)
+        self._greet_first()
         if self._speaking:
             await self._barge_in()
         action = self.dtmf_keys.get(digit) if not self._dtmf_buf else None
@@ -1144,6 +1153,18 @@ class CallSession:
             await asyncio.wait([task])
         return task
 
+    async def _goodbye(self, text: str, reason: str) -> bool:
+        """Say an automatic goodbye, then hang up: unless the caller talked over it or is
+        talking now. Then they are still there, and the call goes on."""
+        task = await self._prompt(text, wait=True)
+        if task is None or task.cancelled() or self._turn_task is not task or self.vad.in_speech \
+                or self._barge_in_pending or self._deciding:
+            self._last_activity = time.time()
+            self.event("goodbye_interrupted", reason)
+            return False
+        await self._hangup(reason)
+        return True
+
     # -- watchdog: silence + max duration -------------------------------------------
     async def _watch(self) -> None:
         """Time limit, wrap-up, cost cap, quick close and silence: checked every second. A failing
@@ -1190,21 +1211,15 @@ class CallSession:
                 and not getattr(self.brain, "paused", False) \
                 and not (self._turn_task is not None and not self._turn_task.done()):
             self.event("quick_close", f"{int(now - since)} s after the call's purpose ended")
-            await self._prompt("Thanks for your time. Goodbye.", wait=True)
-            await self._hangup("quick close")
-            return True
+            return await self._goodbye("Thanks for your time. Goodbye.", "quick close")
         if self._speaking or self.vad.in_speech or getattr(self.brain, "paused", False) or self.transfer_pending:
             return False
         if self._turn_task is not None and not self._turn_task.done():
             return False  # the agent is still working on a reply: not silence
         idle = now - self._last_activity
         if idle > self.idle_hangup_s:
-            task = await self._prompt(
-                "I haven't heard anything, so I'll end the call. Goodbye.", wait=True)
-            if task is not None and task.cancelled():
-                return False  # the caller spoke over the goodbye: they're still there
-            await self._hangup("caller silent")
-            return True
+            return await self._goodbye("I haven't heard anything, so I'll end the call. Goodbye.",
+                                       "caller silent")
         if self._idle_prompts < self.idle_max_prompts:
             step = (self.idle_hangup_s - self.idle_prompt_s) / max(1, self.idle_max_prompts)
             if idle > self.idle_prompt_s + self._idle_prompts * step:

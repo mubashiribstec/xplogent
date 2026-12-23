@@ -12,6 +12,7 @@ the API threadpool) can share one store safely.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -428,6 +429,21 @@ def _without_payload(call: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             call["brief"] = None
     return call
+
+
+# Words that say nothing about what a question is about.
+_FILLER = frozenset("""a about am an and any are as at be been but by can could did do does for from get give go got
+had has have he her him his how i if in is it its just like me much my need no not of on one or our please she should so
+some tell than that the their them then there these they this to too up us want was we were what when where which who
+whose why will with would yes you your s t m re ve ll d""".split())
+
+
+def _stem(word: str) -> str:
+    """A rough stem for matching word beginnings: nights → night, paid stays paid."""
+    for end in ("ing", "ies", "es", "ed", "s"):
+        if word.endswith(end) and len(word) - len(end) >= 4:
+            return word[: -len(end)]
+    return word
 
 
 class Store:
@@ -892,18 +908,28 @@ class Store:
         self._bump_chunks()
 
     def search_chunks_fts(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Pieces with most of the question's words, best first. People ask whole sentences
+        ("when do I get paid for nights?"): the little words are ignored and one word may miss."""
         if not (self._fts and query.strip()):
             return []
-        terms = [t for t in query.replace('"', " ").split() if t]
-        match = " ".join(f'"{t}"' for t in terms) or f'"{query.strip()}"'
+        words = re.findall(r"\w+", query.lower())
+        terms = list(dict.fromkeys(_stem(w) for w in words if w not in _FILLER)) or list(dict.fromkeys(words))
+        if not terms:
+            return []
         try:
             rows = self._query(
                 "SELECT rowid AS id, doc_id, content FROM doc_chunks_fts "
                 "WHERE doc_chunks_fts MATCH ? ORDER BY bm25(doc_chunks_fts) LIMIT ?",
-                (match, limit))
-            return [dict(r) for r in rows]
+                (" OR ".join(f'"{t}"*' for t in terms), limit * 10))
         except sqlite3.OperationalError:
             return []
+        need = -(-len(terms) * 3 // 5)                 # 1 of 1, 2 of 2 or 3, 3 of 4 or 5…
+        out = []
+        for r in rows:
+            found = set(re.findall(r"\w+", r["content"].lower()))
+            if sum(any(w.startswith(t) for w in found) for t in terms) >= need:
+                out.append(dict(r))
+        return out[:limit]
 
     def doc_title(self, doc_id: int) -> str:
         rows = self._query("SELECT source, title FROM documents WHERE id=?", (doc_id,))
@@ -1257,6 +1283,12 @@ class Store:
         rows = self._query("SELECT * FROM campaign_items WHERE campaign_id=? AND state IN ('queued','retry_wait') "
                            "AND next_at<=? ORDER BY next_at, id LIMIT ?", (campaign_id, now, limit))
         return [self._item_row(r) for r in rows]
+
+    def waiting_callbacks(self) -> list[dict[str, Any]]:
+        """People in any campaign, on or off, who were promised a call back at a set time."""
+        return [self._item_row(r) for r in self._query(
+            "SELECT * FROM campaign_items WHERE last_outcome='callback' AND state IN ('queued','retry_wait') "
+            "AND next_at>0")]
 
     def campaign_phones(self, campaign_id: int) -> set[str]:
         """Every number already in this campaign (an upload adds no number twice)."""

@@ -66,6 +66,7 @@ class RtpStream(asyncio.DatagramProtocol):
         self.policy = "dialog"
         self.allowed_hosts: set[str] = set()
         self.signal_hosts: set[str] = set()       # the call's signalling peer (always allowed)
+        self._sdp: tuple[str, int] | None = None  # the media address last agreed in SDP
         self._expect: tuple[str, int] | None = None
         self._expect_until = 0.0
         self.rejected = 0                         # packets dropped: wrong source
@@ -110,9 +111,17 @@ class RtpStream(asyncio.DatagramProtocol):
         grace period only the exact new address may latch, so a late ringback packet from
         another allowed host can't win the race against the real media. (Ringback from the
         very same host and port as the answer can't be told apart from it.)"""
-        self.remote, self.latched = (ip, int(port)), False
+        self._sdp = (ip, int(port))
+        self.remote, self.latched = self._sdp, False
         self.allowed_hosts = {ip} | set(self.signal_hosts)
         self._expect, self._expect_until = (ip, int(port)), time.monotonic() + RELATCH_GRACE_S
+
+    def refresh(self, ip: str, port: int) -> None:
+        """A re-INVITE during the call. A session refresh repeats the same address and a hold may
+        say 0.0.0.0: neither moves the media, and learning the source again would send our
+        audio to an address behind NAT until the next packet arrives."""
+        if ip not in ("0.0.0.0", "::", "") and int(port) and (ip, int(port)) != self._sdp:
+            self.renegotiate(ip, port)
 
     def flush_inbox(self) -> int:
         """Drop audio received before the call was answered (ringback / early media): it

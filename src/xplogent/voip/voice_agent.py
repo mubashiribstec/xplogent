@@ -473,6 +473,7 @@ class DeepgramAgentSession(RealtimeSession):
         if self._ws is None:
             return await CallSession._barge_in(self)
         self.event("barge_in")
+        self._drop_goodbye()
         while not self._play.empty():
             self._play.get_nowait()
         self._model_speaking = False

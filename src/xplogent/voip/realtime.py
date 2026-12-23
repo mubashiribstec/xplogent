@@ -61,6 +61,8 @@ class RealtimeSession(CallSession):
         self._model_speaking = False
         self._speech_stopped_at = 0.0
         self._first_audio_pending = False
+        self._responding = False                  # the model is making a reply: one at a time
+        self._respond_next = False                # asked for another meanwhile
         self._agent_line = ""
         self._turn_knowledge: list[str] = []      # looked up for the caller's last words
 
@@ -161,10 +163,20 @@ class RealtimeSession(CallSession):
     async def _respond(self) -> None:
         if getattr(self.brain, "paused", False) or self.finished.is_set() or self.transfer_pending:
             return
+        if self._responding:
+            self._respond_next = True             # refused until response.done: ask again then
+            return
+        self._responding = True
         await self._send({"type": "session.update", "session": {"type": "realtime",
                                                                 "instructions": self._instructions()}})
         self._first_audio_pending = True
         await self._send({"type": "response.create"})
+
+    async def _response_over(self) -> None:
+        self._responding = False
+        if self._respond_next:
+            self._respond_next = False
+            await self._respond()
 
     # -- model events ------------------------------------------------------------------------
     async def _read(self) -> None:
@@ -223,11 +235,21 @@ class RealtimeSession(CallSession):
         elif kind == "response.done":
             self._last_activity = time.time()
             self._after_audio(self._after_turn)
+            await self._response_over()
         elif kind == "error":
             err = (ev.get("error") or {}).get("message", "") if isinstance(ev.get("error"), dict) else str(ev)
             self.event("realtime_error", err)
             self.turn_timings.append({"stt": "realtime", "llm": f"realtime:{self.rt_model}",
                                       "tts": f"realtime:{self.rt_voice}", "fallbacks": [], "error": err[:300]})
+            if "active response" not in err:      # it may have been our request that failed
+                await self._response_over()
+
+    def _drop_goodbye(self) -> None:
+        """The caller talked over the goodbye: they are still there, so don't hang up on them
+        (the model ends the call again when they are done). A transfer still goes ahead."""
+        if self.brain.state.end and not self.finished.is_set():
+            self.brain.state.end = False
+            self.event("goodbye_interrupted")
 
     def _after_audio(self, then) -> None:
         """Run ``then`` once what the model said has been played, in the background: a hang-up
@@ -303,6 +325,7 @@ class RealtimeSession(CallSession):
         if self._greeting_playing():
             return
         self.event("barge_in")
+        self._drop_goodbye()
         while not self._play.empty():
             self._play.get_nowait()
         self._model_speaking = False

@@ -154,7 +154,7 @@ async def test_tools_keep_the_field_guard_and_search_knowledge():
     brain.retrieve = retrieve
     async with FakeRealtime(
             [{"type": "response.function_call_arguments.done", "name": "end_call", "call_id": "c1",
-              "arguments": "{}"}],
+              "arguments": "{}"}, DONE],                 # the API always closes a reply with response.done
             [{"type": "response.function_call_arguments.done", "name": "search_knowledge", "call_id": "c2",
               "arguments": json.dumps({"query": "prices"})}]) as rt:
         session, _s, _c, _t, hung = make(rt.url, brain=brain)

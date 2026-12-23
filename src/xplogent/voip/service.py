@@ -1095,6 +1095,9 @@ class VoipService:
         done = []
         for cb in due:
             with Store(cfg.db_path) as store:
+                if store.is_dnc(cb["phone"]):         # they opted out since: nobody should ring them
+                    store.set_callback_status(cb["id"], "cancelled", "on the do-not-call list")
+                    continue
                 if now - float(cb.get("due_at") or cb["at"]) > 6 * 3600:      # e.g. the server was off: too late now
                     store.set_callback_status(cb["id"], "missed", "more than 6 hours late")
                     alerts.alert("callback_missed", f"A promised callback to {cb['phone']} "
