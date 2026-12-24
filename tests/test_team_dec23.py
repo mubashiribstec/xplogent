@@ -27,15 +27,14 @@ UPLOAD = {**INFO, "brief": {"source": "upload", "no_crm": True}}
 
 
 class SlowProvider(ScriptedProvider):
-    """A model that takes ``delay`` seconds to begin (a busy or small server)."""
+    """A model that begins only once ``ready`` is set (a busy or small server)."""
 
-    def __init__(self, replies, delay):
+    def __init__(self, replies, ready):
         super().__init__(replies)
-        self.delay, self.asked = delay, 0
+        self.ready = ready
 
     async def stream(self, messages, tools=None, **kw):
-        self.asked += 1
-        await asyncio.sleep(self.delay)
+        await asyncio.wait_for(self.ready.wait(), 20)
         async for ev in super().stream(messages, tools, **kw):
             yield ev
 
@@ -197,7 +196,11 @@ def test_a_withheld_number_is_never_put_on_the_callback_list():
 async def test_a_slow_model_is_covered_with_one_moment_please(monkeypatch):
     monkeypatch.setattr("xplogent.voip.engine.THINKING_AGAIN_S", 0.05)
     _, store, session, call_id, brain = _session(UPLOAD)
-    brain.provider = SlowProvider([said("It pays weekly, every Friday.")], delay=0.4)
+    ready = asyncio.Event()                    # answers after the second line, however slow this machine is
+    record = session._record
+    monkeypatch.setattr(session, "_record", lambda who, text, *a, **k: (
+        record(who, text, *a, **k), ready.set() if text == THINKING_LINES[1] else None)[0])
+    brain.provider = SlowProvider([said("It pays weekly, every Friday.")], ready)
     session.thinking_after_s = 0.05
     await session._reply("How much is it?")
     lines = [t["text"] for t in store.get_call(call_id)["turns"] if t["speaker"] == "agent"]
@@ -208,7 +211,7 @@ async def test_a_slow_model_is_covered_with_one_moment_please(monkeypatch):
 async def test_a_quick_reply_has_no_filler():
     _, store, session, call_id, brain = _session(UPLOAD)
     assert session.thinking_after_s == 4                                  # on by default
-    brain.provider = SlowProvider([said("Yes, every Friday.")], delay=0)
+    brain.provider = ScriptedProvider([said("Yes, every Friday.")])
     await session._reply("Do you pay weekly?")
     assert [t["text"] for t in store.get_call(call_id)["turns"] if t["speaker"] == "agent"] == ["Yes, every Friday."]
     store.close()
