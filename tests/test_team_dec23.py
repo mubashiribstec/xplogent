@@ -159,7 +159,7 @@ def test_a_transferred_call_says_why_for_whoever_picks_it_up():
     def through(brain):
         brain.state.transfer, brain.state.outcome = True, "transferred"
         brain.state.transfer_reason = "interested in the Leeds nurse job"
-    _, row, _, _ = ended(through, ["Hello.", "I'd be interested, I'm free from Monday."])
+    _, row, _, _ = ended(through, ["Hello.", "I'd be interested, I'm free from Monday.", "Yes, put me through."])
     assert row["outcome"] == "transferred"
     assert "Leeds nurse job" in row["summary"] and "free from Monday" in row["summary"]
 

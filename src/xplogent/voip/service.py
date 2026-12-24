@@ -763,7 +763,10 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
         outcome = closing_words(said) or outcome
     if not summary and st.transfer and not st.transfer_failed:       # for whoever picked it up
         why = str(getattr(st, "transfer_reason", "") or "").strip().rstrip(".")
-        summary = " ".join(x for x in ("The AI put them through.", f"Reason: {why}." if why else "", last_words) if x)
+        why = "" if why.startswith("they asked:") else why             # it is in their words below
+        words = " ".join(f"“{x[:160]}”" for x in said[-3:])
+        summary = " ".join(x for x in ("The AI put them through.", f"Reason: {why}." if why else "",
+                                       f"They said: {words}" if words else "") if x)
     elif not summary and not st.outcome and not st.callback:
         summary = ("The transfer failed." if outcome == "transfer_failed" else "They hung up.") + (
             f" {last_words}" if said else " They did not speak.")
