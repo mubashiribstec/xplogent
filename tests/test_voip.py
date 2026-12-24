@@ -114,7 +114,7 @@ async def test_brain_tools_set_state_and_continue():
     ])
     final = Message(role=Role.ASSISTANT, content="I'm sorry about that. Connecting you now.")
     brain = CallBrain(ScriptedProvider([transfer, final]))
-    spoken = [s async for s in brain.respond("stop calling me")]
+    spoken = [s async for s in brain.respond("this is a joke")]
     assert spoken == ["I'm sorry about that.", "Connecting you now."]
     st = brain.state
     assert st.do_not_call and st.transfer and st.outcome == "do_not_call"

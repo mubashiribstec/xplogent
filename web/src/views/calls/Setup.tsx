@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { VoipStatus, listOllamaServers, testOllama } from "../../api";
 import { CardBoundary } from "../../components/CardBoundary";
 import { ModelTestButton } from "../../components/ModelTest";
+import { useSwitchOnCheck } from "../../lib/useSwitchOn";
 import { FAST_CALL_MODELS, FREE_MODELS } from "../../lib/models";
 import { Callout, Card, Field, SelectField, Switch, TextField } from "../../ui";
 import { AlertsCard } from "../AlertsCard";
@@ -15,13 +16,15 @@ export function Setup({ cfg, status, mainModel, presets, secrets, save, toast }:
   secrets: Record<string, boolean>; save: Saver; toast: Toaster;
 }) {
   const outbound = cfg.outbound ?? {};
+  const { checking, check } = useSwitchOnCheck();
   const vm = cfg.voicemail ?? {};
   const rec = cfg.recording ?? {};
   const s2s = cfg.mode === "voice_agent" || cfg.mode === "realtime";
   return (
     <div className="stack">
       <Card data-tour="setup" title="Phone agent" description="Switch the agent on when the checks on Overview are green."
-        actions={<Switch checked={!!cfg.enabled} label={cfg.enabled ? "On" : "Off"} onChange={(on) => save({ enabled: on })} />}>
+        actions={<Switch checked={!!cfg.enabled} label={checking ? "Checking the model…" : cfg.enabled ? "On" : "Off"} disabled={checking}
+          onChange={async (on) => { if (!on || await check()) save({ enabled: on }); }} />}>
         <div className="form-grid">
           <TextField label="Company name" value={cfg.company ?? ""} hint="Said in the greeting as {company}."
             onCommit={(v) => save({ company: v.trim() })} />

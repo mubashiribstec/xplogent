@@ -155,6 +155,11 @@ def render_template(text: str, variables: dict[str, Any]) -> str:
     return out
 
 
+# A greeting written for people who ring us, and what to say instead when we ring them.
+_INBOUND_WORDS = re.compile(r"\b(?:thank(?:s| you)[^.?!]{0,20}\bfor (?:calling|ringing|your call)|how (?:can|may) i help)\b", re.I)
+OUTBOUND_GREETING = "Hello, this is {company}'s AI assistant{recorded}. Is now a good time to talk?"
+
+
 def opening_greeting(v: dict[str, Any], info: dict[str, Any], contact: dict[str, Any] | None,
                      variables: dict[str, Any], template: dict[str, Any] | None) -> tuple[str, str]:
     """The call's first line, and the first name it checks ("" when there is no identity
@@ -172,6 +177,12 @@ def opening_greeting(v: dict[str, Any], info: dict[str, Any], contact: dict[str,
         # The campaign's own opening line (the disclosure is put in if it isn't there). A CRM
         # campaign without one keeps the identity line below.
         return outreach_opening(v, brief), first_name
+    if is_outbound(info) and not info.get("test") and not template and not first_name \
+            and _INBOUND_WORDS.search(greeting_v.get("greeting") or ""):
+        # We rang them: "thanks for calling" is the greeting for people who ring us.
+        line = str(out_cfg.get("greeting") or "").strip() or OUTBOUND_GREETING.replace(
+            "{recorded}", ", on a recorded line" if recording_enabled(v) else "")
+        return render_template(effective_greeting({**v, "greeting": line}), variables), ""
     if is_outbound(info) and out_cfg.get("identity_check", True) and first_name and not realtime_mode:
         # Privacy: who are we speaking to, before any word about a job or an application.
         line = str(out_cfg.get("identity_line") or "").strip() or identity_line(v)
@@ -478,6 +489,7 @@ def build_session(cfg: Config, store: Store, info: dict[str, Any], *, send_audio
         persona += f" They dialled {info['original_called_number']}."
     silence_cfg = v.get("silence") or {}
     session_kw.setdefault("idle_prompt_s", float(silence_cfg.get("prompt_after_s", 12.0)))
+    session_kw.setdefault("thinking_after_s", float((v.get("thinking") or {}).get("say_after_s", 4) or 0))
     session_kw.setdefault("barge_in_stop_s",
                           float((v.get("barge_in") or {}).get("stop_after_s", 1.2) or 0))
     session_kw.setdefault("idle_hangup_s", float(silence_cfg.get("hangup_after_s", 30.0)))
@@ -716,7 +728,8 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
     outcome, moving the campaign on); each later step may fail without taking the others with it."""
     st = brain.state
     before = store.get_call(call_id) or {}
-    if st.do_not_call and contact_phone and not before.get("test"):
+    withheld = sum(ch.isdigit() for ch in contact_phone) < 2        # "anonymous", "Unavailable"
+    if st.do_not_call and contact_phone and not withheld and not before.get("test"):
         store.add_dnc(contact_phone, "asked on call")
 
     def attempt(what: str, step: Any) -> Any:
@@ -731,7 +744,29 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
             else round(minutes * float((cfg.voip or {}).get("cost_per_minute", 0.0)), 4))
     outcome = st.outcome or ("callback" if st.callback else
                              "transfer_failed" if st.transfer_failed else "abandoned")
-    summary = st.summary or (f"Callback requested: {st.callback}" if st.callback else "")
+    asked = str(getattr(st, "asked", "") or "")
+    if outcome in ("abandoned", "transfer_failed") and asked and not st.do_not_call and not before.get("test"):
+        # They asked for a person or a call back and it never happened: a person must ring them,
+        # not a retry as if nobody had answered.
+        outcome, st.callback_who = "recruiter_callback", "recruiter"
+        from xplogent.voip.caller_says import asks_for_person
+
+        st.callback = st.callback or ("as soon as you can" if asks_for_person(asked) else "when they asked: see the note")
+        st.callback_note = f"They asked: “{asked}”. The call ended before the agent had arranged it."
+    summary = (st.summary or st.callback_note if outcome == "recruiter_callback" else st.summary) or (
+        f"Callback requested: {st.callback}" if st.callback else "")
+    said = [t["text"] for t in before.get("turns") or [] if t.get("speaker") == "caller"]
+    last_words = f"Their last words: “{said[-1][:160]}”" if said else ""
+    if outcome == "abandoned":
+        from xplogent.voip.caller_says import closing_words
+
+        outcome = closing_words(said) or outcome
+    if not summary and st.transfer and not st.transfer_failed:       # for whoever picked it up
+        why = str(getattr(st, "transfer_reason", "") or "").strip().rstrip(".")
+        summary = " ".join(x for x in ("The AI put them through.", f"Reason: {why}." if why else "", last_words) if x)
+    elif not summary and not st.outcome and not st.callback:
+        summary = ("The transfer failed." if outcome == "transfer_failed" else "They hung up.") + (
+            f" {last_words}" if said else " They did not speak.")
     fields_report = (attempt("read the recorded fields", brain.fields.report)
                      if getattr(brain, "fields", None) is not None else None)
     if fields_report is not None and outcome != "voicemail":     # nobody to ask on a machine
@@ -761,6 +796,13 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
                   if values.get(k)), "")
     attempt("save the call details", lambda: store.set_call_cdr(
         call_id, caller_name=given or None, end_reason=end_reason(session, st)))
+    if withheld and st.callback and not test:
+        from xplogent.voip.upload import to_e164
+
+        contact_phone = next((p for k, x in values.items() if ("phone" in k or "number" in k) and (p := to_e164(x))), "")
+        if not contact_phone and not st.do_not_call:
+            alerts.alert("callback_no_number", f"A caller with a withheld number wants a call back (call {call_id}): "
+                         "see the call for what they said.", force=True)
     if contact_phone and not test and not st.do_not_call:
         attempt("schedule the callback",
                 lambda: _schedule_callback(store, call_id, st, brief, contact_phone, outcome, in_campaign))

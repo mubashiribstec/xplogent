@@ -12,6 +12,7 @@ from __future__ import annotations
 import struct
 import warnings
 from array import array
+from collections import deque
 
 try:  # Python <= 3.12, or the audioop-lts backport
     with warnings.catch_warnings():
@@ -162,11 +163,16 @@ class VAD:
     """
 
     def __init__(self, threshold: float = 500.0, silence_ms: int = 700,
-                 min_speech_ms: int = 200, frame_ms: int = 20, max_utterance_ms: int = 15000) -> None:
+                 min_speech_ms: int = 200, frame_ms: int = 20, max_utterance_ms: int = 15000,
+                 preroll_ms: int = 300) -> None:
         self.threshold = threshold
         self.silence_frames = max(1, silence_ms // frame_ms)
         self.min_speech_frames = max(1, min_speech_ms // frame_ms)
         self.max_frames = max(1, max_utterance_ms // frame_ms)
+        # Words begin softly ("Do you…", "Yeah"): the moment before the first loud frame is kept
+        # too, or speech-to-text hears only the rest ("sponsor visas?").
+        self._before: deque[bytes] = deque(maxlen=max(0, preroll_ms // frame_ms))
+        self.preroll_bytes = 0               # how much of the buffer is from before the speech
         self._buf = bytearray()
         self._speech = 0
         self._silence = 0
@@ -180,6 +186,10 @@ class VAD:
     def feed(self, frame: bytes) -> str | None:
         loud = rms(frame) >= self.threshold
         if loud:
+            if not self._active:
+                self._buf.extend(b"".join(self._before))
+                self.preroll_bytes = len(self._buf)
+                self._before.clear()
             self._buf.extend(frame)
             self._speech += 1
             self._silence = 0
@@ -191,6 +201,7 @@ class VAD:
                 return "speech_end"
             return None
         if not self._active:
+            self._before.append(frame)
             return None
         self._buf.extend(frame)  # keep trailing silence for natural word endings
         self._silence += 1
@@ -208,7 +219,7 @@ class VAD:
 
     def reset(self) -> None:
         self._buf.clear()
-        self._speech = self._silence = 0
+        self._speech = self._silence = self.preroll_bytes = 0
         self._active = self._announced = False
 
 

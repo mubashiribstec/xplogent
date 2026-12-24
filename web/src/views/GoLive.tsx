@@ -1,4 +1,5 @@
 import { AlertTriangle, Check, CheckCircle2 } from "lucide-react";
+import { useSwitchOnCheck } from "../lib/useSwitchOn";
 import { useConfirm } from "../ui/confirm";
 import { useEffect, useState } from "react";
 import { CallAgentInfo, CallRow, ReadinessItem, getCallAgent } from "../api";
@@ -84,20 +85,22 @@ function AgentSwitch({ on, items, onSwitch }: {
 }) {
   const [busy, setBusy] = useState(false);
   const confirm = useConfirm();
+  const { checking, check } = useSwitchOnCheck();
   // "Phone agent switched on" is what this button does: it isn't a reason to hesitate.
   const red = items.filter((i) => i.required && !i.ok && i.id !== "enabled").map((i) => i.label);
   const flip = async () => {
     if (!onSwitch) return;
     if (!on && red.length && !(await confirm({ title: "Switch on with red checks?", confirmLabel: "Switch on anyway",
       body: `These checks are still red:\n• ${red.join("\n• ")}\n\nSwitch the phone agent on anyway (for testing)?` }))) return;
+    if (!on && !red.length && !(await check())) return;
     setBusy(true);
     try { await onSwitch(!on); } finally { setBusy(false); }
   };
   return (
     <div className={`agent-switch ${on ? "on" : "off"}`} style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", margin: "4px 0 10px" }}>
       <span className={`pill ${on ? "green" : "off"}`}><span className="dot" />Phone agent {on ? "on" : "off"}</span>
-      <button className={`btn ${on ? "" : "primary"}`} disabled={busy || !onSwitch} onClick={flip}>
-        {busy ? "Saving…" : on ? "Switch off" : "Switch on"}</button>
+      <button className={`btn ${on ? "" : "primary"}`} disabled={busy || checking || !onSwitch} onClick={flip}>
+        {checking ? "Checking the model…" : busy ? "Saving…" : on ? "Switch off" : "Switch on"}</button>
       <span className="dim small">{on
         ? "Answering incoming calls."
         : "Off: incoming calls are refused (except the PBX extension's test callers). Test calls from Call now and the browser still work."}</span>

@@ -11,10 +11,10 @@ import os
 from typing import Any
 from urllib.parse import urlparse
 
+from xplogent.providers import key_health
+
 LOCAL_TTS_HINTS = ("kokoro", "localhost", "127.0.0.1")
-_PROVIDER_KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
-                  "gemini": "GEMINI_API_KEY", "openrouter": "OPENROUTER_API_KEY",
-                  "vercel": "AI_GATEWAY_API_KEY"}
+_PROVIDER_KEYS = key_health.KEY_ENV
 
 
 def public_url_problem(url: str) -> str:
@@ -107,6 +107,8 @@ def speech_status(v: dict[str, Any], env: dict[str, str]) -> tuple[bool, str]:
     else:
         if not stt.get("base_url") and not _key(env, str(stt.get("api_key_env", "OPENAI_API_KEY"))):
             problems.append("speech-to-text needs a URL or an OpenAI key")
+        elif not stt.get("base_url") and key_health.refused(str(stt.get("api_key_env", "OPENAI_API_KEY")), env):
+            problems.append("speech-to-text uses OpenAI, which refused the key: paste a new one in Settings")
     tts_kind = str(tts.get("provider") or "openai")
     base = str(tts.get("base_url") or "https://api.openai.com/v1")
     if tts_kind in ("elevenlabs", "cartesia", "deepgram"):
@@ -118,6 +120,9 @@ def speech_status(v: dict[str, Any], env: dict[str, str]) -> tuple[bool, str]:
     elif "api.openai.com" in base and not _key(env, str(tts.get("api_key_env", "OPENAI_API_KEY"))):
         problems.append("text-to-speech uses OpenAI but no OpenAI key is set: "
                         "choose 'Local on this server' in Speech")
+    elif "api.openai.com" in base and key_health.refused(str(tts.get("api_key_env", "OPENAI_API_KEY")), env):
+        problems.append("text-to-speech uses OpenAI, which refused the key: paste a new one in Settings, "
+                        "or choose 'Local on this server' in Speech")
     detail = (tts_kind if tts_kind in ("elevenlabs", "cartesia", "deepgram")
               else "local" if any(h in base for h in LOCAL_TTS_HINTS) else base)
     if stt_kind in ("deepgram", "cartesia"):
@@ -233,8 +238,10 @@ def checklist(v: dict[str, Any], model: str, env: dict[str, str] | None = None,
     needs = _PROVIDER_KEYS.get(provider)
     model_ok = not needs or _key(env, needs)
     retired = retired_model(call_model)
-    add("model", "Model for calls", model_ok and not retired,
-        retired or (call_model if model_ok else f"{call_model} needs {needs}: add it in Settings or pick an Ollama model"))
+    bad_key = bool(needs) and key_health.refused(needs, env)
+    add("model", "Model for calls", model_ok and not retired and not bad_key,
+        retired or (f"{provider} refused {needs}: paste a new key in Settings, then press Test" if bad_key else "")
+        or (call_model if model_ok else f"{call_model} needs {needs}: add it in Settings or pick an Ollama model"))
     company = str(v.get("company") or "").strip()
     placeholder = company.lower() in ("", "our company")
     add("company", "Company name", not placeholder,

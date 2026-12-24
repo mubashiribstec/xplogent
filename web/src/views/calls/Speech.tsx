@@ -35,7 +35,7 @@ const STT_MODELS: Record<SttKind, { value: string; label: string }[]> = {
     { value: "gpt-4o-transcribe", label: "GPT-4o transcribe" }],
 };
 const TTS_PRESETS: Record<Exclude<TtsKind, "custom">, Record<string, any>> = {
-  local: { provider: "openai", base_url: "http://kokoro:8880/v1", model: "kokoro", voice: "af_heart", sample_rate: 24000 },
+  local: { provider: "openai", base_url: "http://kokoro:8880/v1", model: "kokoro", voice: "bf_emma", sample_rate: 24000 },
   openai: { provider: "openai", base_url: "https://api.openai.com/v1", model: "tts-1", voice: "alloy", sample_rate: 24000 },
   elevenlabs: { provider: "elevenlabs", model: "eleven_flash_v2_5", voice: "", sample_rate: 24000 },
   cartesia: { provider: "cartesia", model: "sonic-3.6", voice: GEMMA, sample_rate: 24000, language: "en" },
@@ -174,7 +174,8 @@ function VoiceCard({ cfg, secrets, save, toast, saveKey }: CardProps) {
         ]} />
       <div className="form-grid mt-4">
         {keyName && <SecretField label={keyName} isSet={!!secrets[keyName]} onSave={(v) => saveKey(keyName, v)} />}
-        <VoicePicker value={String(tts.voice ?? "")} voices={voices} onChange={(v) => save({ tts: { ...tts, voice: v } })}
+        <VoicePicker value={String(tts.voice ?? "")} voices={voices}
+          hint={kind === "local" || kind === "custom" ? "Paste the voice's id: this voice server doesn't list them." : undefined} onChange={(v) => save({ tts: { ...tts, voice: v } })}
           extra={kind === "cartesia" ? [{ id: GEMMA, name: "Gemma · UK female (recommended for UK calls)" }] : []} />
         {(kind === "local" || kind === "openai" || kind === "custom") && (
           <TextField label="Server URL" value={tts.base_url ?? ""} onCommit={(v) => save({ tts: { ...tts, base_url: v.trim() } })} />
@@ -213,9 +214,9 @@ function useVoices(provider: string, dep: string) {
   return { list: state.list, error: state.error };
 }
 
-function VoicePicker({ value, voices, onChange, extra = [], label = "Voice" }: {
+function VoicePicker({ value, voices, onChange, extra = [], label = "Voice", hint }: {
   value: string; voices: { list: { id: string; name: string }[] | null }; onChange: (v: string) => void;
-  extra?: { id: string; name: string }[]; label?: string;
+  extra?: { id: string; name: string }[]; label?: string; hint?: string;
 }) {
   const list = useMemo(() => {
     const all = [...extra, ...(voices.list ?? [])];
@@ -223,7 +224,7 @@ function VoicePicker({ value, voices, onChange, extra = [], label = "Voice" }: {
   }, [voices.list, extra]);
   if (!list.length) {
     return <TextField label={label} value={value} placeholder={voices.list === null ? "loading voices…" : "voice id"}
-      hint="Add the key to choose from a list, or paste a voice id." onCommit={(v) => onChange(v.trim())} />;
+      hint={hint ?? "Add the key to choose from a list, or paste a voice id."} onCommit={(v) => onChange(v.trim())} />;
   }
   return (
     <SelectField label={label} value={value} onChange={onChange}

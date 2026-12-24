@@ -390,8 +390,10 @@ Upload a list (Excel / CSV)**, set:
 Then upload the file on the campaign's card and switch the campaign on.
 
 **The file** (.xlsx or .csv, up to 5 MB and 10,000 rows):
-- **Columns:** the first row names them. **Name** and **Phone** are required; **Number** or
-  **Mobile** work for Phone. Other columns are kept as notes for each person.
+- **Columns:** one row at the top names them. **Name** and **Phone** are required; **Number** or
+  **Mobile** and other usual names (Contact Number, Telephone, Cell…) work for Phone, and separate
+  First name and Surname columns are joined. A title above the column names is fine. A cell with two
+  numbers uses the first; "KHAN, SARAH" becomes "Sarah Khan". Other columns are kept as notes for each person.
 - **UK numbers:** `07700 900123`, `+44 7700 900123`, `0044…`, and `7700900123` from a cell that
   lost its 0 all become `+447700900123`.
 - **Other numbers:** international `+…` numbers pass through, and so do short PBX extensions
@@ -539,6 +541,25 @@ outbound. It comes from Xplogent's own database, so it works with or without the
 - not answered: SIP 486.
 
 Older calls leave it blank. Your filter choices are remembered in this browser.
+
+## Transfers: how the employee knows it came from the AI
+
+The AI hands the call to the hand-off number (or the campaign's own transfer number) and leaves.
+On its own, the employee's phone shows only the caller's number, exactly like any other call.
+Label it in the phone system, so nobody has to guess:
+
+1. **A label on the phone screen (FreePBX, no change in Xplogent).** Create a *Ring Group* used only
+   for AI transfers, for example `650`, with your recruiters in it. Set its **CID Name Prefix** to
+   `AI INTERESTED `. The phone then shows "AI INTERESTED" with the number.
+2. **A spoken notice (optional).** Use a *Queue* instead of a ring group, with the same prefix and an
+   **Agent Announcement** such as "Transfer from the AI, interested candidate". Only the employee
+   hears it, when they pick up.
+3. In Xplogent, put that number (`650`) in the campaign's **Put interested people through to** field. Use a different one
+   for the general hand-off number, because people who ring in and ask for a person aren't
+   necessarily interested.
+
+What was said is in **Calls** and in the **CDR Report** as soon as the call has been handed over:
+search the caller's number for the reason, the summary, the transcript and the recording.
 
 ## Calling and testing
 
@@ -746,6 +767,21 @@ Xplogent server itself.
 Per-minute cost is roughly carrier + the LLM you choose. Pick a small, fast model in
 `voip.model`. Local speech removes the speech charges. `voip.cost_per_minute` is your own
 estimate, shown per call.
+
+## Safety nets: what doesn't depend on the model
+
+A slow or forgetful model must not lose these, so Xplogent listens for them itself:
+
+- **"Take me off your list", "don't call me again":** recorded as do-not-call straight away. In the
+  standard mode the agent gives a fixed apology and ends the call; it never argues.
+  "Don't call me before five" is not an opt-out.
+- **"I'll put you through now":** if the agent says it, the transfer happens, even if the model
+  forgot to ask for it.
+- **"Put me through" or "ring me next week", and the call ends first:** the person goes on the
+  recruiters' callback list with their own words, instead of being redialled as unanswered.
+- **"Not interested" or "wrong number", and they hang up:** recorded as that, so they aren't redialled.
+- **A slow reply:** after `voip.thinking.say_after_s` seconds (4; 0 = off) the agent says "One moment,
+  please." instead of leaving silence.
 
 ## Safety defaults
 

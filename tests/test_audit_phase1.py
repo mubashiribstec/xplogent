@@ -44,7 +44,7 @@ def _dnc_goodbye():
 
 async def test_a_cut_off_goodbye_still_records_do_not_call_but_does_not_act():
     brain = CallBrain(_dnc_goodbye())
-    reply = brain.respond("stop calling me")
+    reply = brain.respond("leave me alone")
     first = await reply.__anext__()
     assert first.startswith("Of course")
     brain.turn_cancelled()                            # the caller talked over "Goodbye."
@@ -57,7 +57,7 @@ async def test_a_cut_off_goodbye_still_records_do_not_call_but_does_not_act():
 
 async def test_a_goodbye_said_in_full_ends_the_call():
     brain = CallBrain(_dnc_goodbye())
-    said = [s async for s in brain.respond("stop calling me")]
+    said = [s async for s in brain.respond("leave me alone")]
     assert said[:2] == ["Of course, we won't call you again.", "Goodbye."]
     assert brain.state.do_not_call and brain.state.end
     roles = [m.role for m in brain.history]

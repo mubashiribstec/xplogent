@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from xplogent.core.logging import get_logger
@@ -54,6 +54,9 @@ TRANSFER_FAILED_LINE = ("I'm sorry, I couldn't connect you to a colleague just n
                         "I can keep helping you, or arrange a call back.")
 # Silence recovery (vs-Retell brief C5): at most ``idle_max_prompts`` short prompts,
 # spaced between the first-prompt delay and the hangup delay, then a polite goodbye.
+# While a reply is slow to come: a person would say this rather than leave dead air.
+THINKING_LINES = ("One moment, please.", "Sorry to keep you, I'm still with you.")
+THINKING_AGAIN_S = 9.0
 SILENCE_PROMPTS = ("Are you still there?", "I still can't hear you — are you there?")
 
 # -- filler vs real interruption (latency / cancellation-loop fix, 2026-11-07) --------
@@ -167,11 +170,14 @@ class CallSession:
                  voicemail_message: str = "",
                  prepared_audio: dict[str, tuple[list[bytes], int]] | None = None,
                  wrap_up_s: float = 60.0, quick_close_s: float = 45.0, cost_cap: float = 0.0,
-                 cost_rates: dict[str, float] | None = None, barge_in_stop_s: float = 0.0) -> None:
+                 cost_rates: dict[str, float] | None = None, barge_in_stop_s: float = 0.0,
+                 thinking_after_s: float = 0.0) -> None:
         self.brain, self.stt, self.tts = brain, stt, tts
         # The caller has talked over the reply this long without a pause: the agent goes quiet
         # at once (0 = only after the utterance ends and is transcribed, as before).
         self.barge_in_stop_s = barge_in_stop_s
+        # No reply ready this long after the caller stopped: say so instead of leaving dead air (0 = off).
+        self.thinking_after_s = thinking_after_s
         self._play_gate = asyncio.Event()       # cleared = playback held (caller talking over it)
         self._play_gate.set()
         self._gate_reopened = False
@@ -186,6 +192,7 @@ class CallSession:
         # so the agent doesn't talk over them and voicemail can be spotted first.
         self.listen_first, self.hello_wait_s = listen_first, hello_wait_s
         self._awaiting_hello = False
+        self._spoke_after_listening = False  # we waited for their "Hello?" and have begun to speak
         self._hello_task: asyncio.Task | None = None
         self.amd = amd                      # amd.MachineDetector (outbound) or None
         # Left on an answering machine after its beep (or a pause); "" = hang up silently.
@@ -450,6 +457,11 @@ class CallSession:
     def _record(self, speaker: str, text: str) -> None:
         if text.strip():
             self.event("caller" if speaker == "caller" else "agent", text.strip()[:80])
+        if speaker == "caller" and text.strip() and hasattr(self.brain, "note_request"):
+            try:
+                self.brain.note_request(text)
+            except Exception:  # noqa: BLE001 - a safety net must never break the call
+                _log.exception("noting the caller's request failed")
         if speaker == "agent" and text.strip():
             self._last_agent_line = text.strip()
         if self.on_turn and text.strip():
@@ -474,7 +486,7 @@ class CallSession:
                 continue
             event = self.vad.feed(frame)
             if self.amd is not None and not self.amd.done and \
-                    self.amd.frame(frame, self.vad.in_speech):
+                    self.amd.frame(frame, self.vad.in_speech, answering_us=self._spoke_after_listening):
                 await self._machine(self.amd.reason)
                 return
             if self._barge_in_pending and self.vad.in_speech:
@@ -498,7 +510,7 @@ class CallSession:
                     # the 28 Oct restart loop (every "Hello?" rebuilt the reply).
                     self._barge_in_pending = True
                     self._barge_in_started_at = time.time()
-                    self._barge_in_audio_s = len(self.vad._buf) / 16000.0   # speech before the VAD fired
+                    self._barge_in_audio_s = (len(self.vad._buf) - self.vad.preroll_bytes) / 16000.0   # speech before the VAD fired
             elif event == "speech_end":
                 self._speech_end_at = time.time()
                 stream, self._stream = self._stream, None
@@ -748,6 +760,33 @@ class CallSession:
             await self._barge_in()
         self._run_turn(self._reply(text.strip()))
 
+    async def _with_patience(self, reply: AsyncIterator[str]) -> AsyncIterator[str]:
+        """The reply's sentences; while the first one is slow to come, "one moment, please"."""
+        if self.thinking_after_s <= 0:
+            async for sentence in reply:
+                yield sentence
+            return
+        waits = iter(((self.thinking_after_s, THINKING_LINES[0]), (THINKING_AGAIN_S, THINKING_LINES[1])))
+        nxt = asyncio.ensure_future(anext(reply, None))
+        try:
+            for after, line in waits:
+                done, _ = await asyncio.wait({nxt}, timeout=after)
+                if done:
+                    break
+                self._record("agent", line)
+                self.event("thinking", f"no reply after {after:g} s")
+                await self._say(line)
+            sentence = await nxt
+            while sentence is not None:
+                yield sentence
+                sentence = await anext(reply, None)
+        finally:
+            if not nxt.done():
+                nxt.cancel()
+                await asyncio.wait({nxt})
+            with contextlib.suppress(Exception):
+                await reply.aclose()
+
     async def _reply(self, text: str, record_as: str | None = None) -> None:
         reply_parts: list[str] = []
         recorded = False
@@ -771,8 +810,7 @@ class CallSession:
             stage = {"llm_first_sentence_ms": 0.0, "tts_first_audio_ms": 0.0, "total_ms": 0.0}
 
             async def sentences():
-                nonlocal first
-                async for sentence in self.brain.respond(text):
+                async for sentence in self._with_patience(self.brain.respond(text)):
                     reply_parts.append(sentence)
                     yield sentence
 

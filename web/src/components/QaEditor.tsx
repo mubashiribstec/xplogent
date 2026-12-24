@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FileUp, Plus, Save, Trash2 } from "lucide-react";
 import type { QaPair } from "../api";
 import { Button } from "../ui";
+import { useToast } from "./Toast";
 
 const MAX_PAIRS = 50;
 const MAX_Q = 200;
@@ -12,6 +13,7 @@ const MAX_A = 600;
 export function QaEditor({ value, onSave, emptyHint }: {
   value: QaPair[]; onSave: (rows: QaPair[]) => Promise<boolean>; emptyHint?: string;
 }) {
+  const toast = useToast();
   const [rows, setRows] = useState<QaPair[]>(value);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -34,7 +36,16 @@ export function QaEditor({ value, onSave, emptyHint }: {
   const add = () => { setRows((rs) => [...rs, { q: "", a: "" }]); setDirty(true); };
   const importCsv = async (file: File) => {
     const pairs = parseQaCsv(await file.text());
-    if (pairs.length) { setRows((rs) => [...rs, ...pairs].slice(0, MAX_PAIRS)); setDirty(true); }
+    if (!pairs.length) {
+      toast(/^PK/.test(await file.slice(0, 2).text())
+        ? "That is an Excel file: save it as CSV first (two columns: question, answer)."
+        : "No questions found. The CSV needs two columns: question, then answer.", "error");
+      return;
+    }
+    const room = Math.max(0, MAX_PAIRS - rows.length);
+    setRows((rs) => [...rs, ...pairs].slice(0, MAX_PAIRS)); setDirty(true);
+    toast(pairs.length > room ? `Only ${room} of ${pairs.length} added: ${MAX_PAIRS} questions at most. Press Save to keep them.`
+      : `${pairs.length} question${pairs.length === 1 ? "" : "s"} added. Press Save to keep them.`, "success");
   };
   const save = async () => {
     setBusy(true);

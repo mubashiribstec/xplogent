@@ -50,6 +50,7 @@ export function App() {
   const [drawer, setDrawer] = useState(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [onboard, setOnboard] = useState(false);
+  const [setups, setSetups] = useState(0);        // first-run setup finished: the page behind it reloads
   // null = still checking: render nothing that calls the API until we know.
   const [authed, setAuthed] = useState<boolean | null>(null);
   const isPhone = useMediaQuery("(max-width: 639px)");
@@ -183,7 +184,7 @@ export function App() {
         )}
         <main id="main" className="page" tabIndex={-1} style={{ outline: "none" }}>
           <Suspense fallback={<div className="page-loading"><span className="spinner" aria-label="Loading" /></div>}>
-            <Page key={tab} />
+            <Page key={`${tab}-${setups}`} />
           </Suspense>
         </main>
       </div>
@@ -193,7 +194,7 @@ export function App() {
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onGo={(p) => go(p)}
         onNewChat={() => { try { localStorage.removeItem("xplogent_session"); } catch { /* ignore */ } go("chat"); }}
         onTour={() => setTourOpen(true)} />
-      {onboard && <Onboarding onDone={() => setOnboard(false)} />}
+      {onboard && <Onboarding onDone={() => { setOnboard(false); setSetups((n) => n + 1); }} />}
       <Tour open={tourOpen && !onboard} onGo={(p) => go(p)} onClose={closeTour} />
     </div>
   );

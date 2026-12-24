@@ -3,7 +3,8 @@ every line (SIP trunk, PBX extension; Telnyx also has the carrier's own).
 
 In the first seconds after answer, any of these means a machine:
 - the callee speaks without a pause for longer than ``long_speech_s`` (people say
-  "Hello?"; voicemail greetings run on);
+  "Hello?"; voicemail greetings run on). Only speech that began before we spoke: after our
+  opening line it is a person answering us ("Hang on, who did you say you were?");
 - speech-to-text hears a voicemail phrase ("leave a message", "after the tone"…);
 - a beep: a steady 800–1,200 Hz tone held for 250 ms (a Goertzel filter bank).
 
@@ -82,7 +83,7 @@ class MachineDetector:
     def start(self, now: float) -> None:
         self.answered_at = now
 
-    def frame(self, pcm16: bytes, in_speech: bool) -> str:
+    def frame(self, pcm16: bytes, in_speech: bool, answering_us: bool = False) -> str:
         if self.done or self.reason:
             return ""
         self.audio_s += len(pcm16) / 16000
@@ -91,7 +92,7 @@ class MachineDetector:
             return ""
         if in_speech:
             if self._speech_from is None:
-                self._speech_from = self.audio_s
+                self._speech_from = self.audio_s if not answering_us else math.inf
             if self._speech_from < self.window_s and self.audio_s - self._speech_from >= self.long_speech_s:
                 self.reason = f"greeting ran {self.audio_s - self._speech_from:.1f} s without a pause"
                 return self.reason
@@ -103,7 +104,7 @@ class MachineDetector:
         return ""
 
     def text(self, text: str, now: float) -> str:
-        if self.done or self.reason or now - self.answered_at > self.window_s + self.long_speech_s + 6:
+        if self.done or self.reason or now - self.answered_at > self.window_s + self.long_speech_s + 12:
             return ""
         if is_voicemail_text(text):
             self.reason = f'voicemail greeting ("{text[:60]}")'

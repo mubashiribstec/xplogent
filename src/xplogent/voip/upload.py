@@ -23,8 +23,16 @@ MAX_COLS = 50                        # columns read per row (name, phone and a f
 MAX_SCANNED_ROWS = MAX_ROWS * 5      # rows read, blank ones included
 MAX_EXTRA = 10                       # extra columns kept per row
 EMERGENCY = {"999", "112", "911", "000"}
-_NAME_HEADERS = ("name", "full name", "full_name", "candidate", "candidate name", "contact", "contact name")
-_PHONE_HEADERS = ("phone", "number", "phone number", "phone_number", "mobile", "mobile number", "telephone", "tel")
+# Best first: with both "Mobile" and "Telephone" columns, the mobile is rung.
+_NAME_HEADERS = ("name", "full name", "candidate name", "candidate", "contact name", "applicant name", "applicant",
+                 "customer name", "customer", "client name", "client", "person", "contact")
+_FIRST_HEADERS = ("first name", "firstname", "forename", "given name")
+_LAST_HEADERS = ("last name", "lastname", "surname", "family name")
+_PHONE_HEADERS = ("phone", "mobile", "number", "phone number", "mobile number", "mobile phone", "mobile phone number",
+                  "contact number", "contact phone", "phone no", "mobile no", "contact no", "cell", "cell phone",
+                  "telephone", "telephone number", "telephone no", "tel", "tel no", "tel number", "phone 1", "mobile 1",
+                  "home phone", "contact")
+HEADER_ROWS = 10                     # a title or notes may sit above the column names
 
 
 class UploadError(ValueError):
@@ -53,7 +61,8 @@ def to_e164(raw: Any) -> str:
         digits = "0" + digits[2:].lstrip("0")
     elif len(digits) == 10 and digits[0] in "1237" and not clean.startswith("+"):
         digits = "0" + digits                             # Excel dropped the leading 0 of 07…
-    m = re.fullmatch(r"0([1237]\d{8,9})", digits)
+    # A UK mobile is 07 and nine more digits; one short is a typing mistake, not a number.
+    m = re.fullmatch(r"0([123]\d{8,9}|7\d{9})", digits)
     return "+44" + m.group(1) if m else ""
 
 
@@ -63,6 +72,14 @@ def _cell(value: Any) -> str:
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return " ".join(str(value).split())
+
+
+class _Row(list):
+    """A row's cells and its number in the file, as Excel shows it."""
+
+    def __init__(self, cells: Any, n: int) -> None:
+        super().__init__(cells)
+        self.n = n
 
 
 def _rows_xlsx(data: bytes) -> list[list[Any]]:
@@ -97,7 +114,7 @@ def _rows_xlsx(data: bytes) -> list[list[Any]]:
                 raise UploadError(f"too many rows: at most {MAX_ROWS:,} contacts per upload")
             if not any(c is not None and str(c).strip() for c in row):
                 continue                                          # blank lines don't count
-            rows.append(list(row))
+            rows.append(_Row(row, seen))
             if len(rows) > MAX_ROWS + 1:
                 raise UploadError(f"too many rows: at most {MAX_ROWS:,} contacts per upload")
         return rows
@@ -122,8 +139,8 @@ def _rows_csv(data: bytes) -> list[list[Any]]:
         dialect = csv.excel
     rows: list[list[Any]] = []
     try:
-        for row in csv.reader(io.StringIO(text), dialect):
-            rows.append(row)
+        for n, row in enumerate(csv.reader(io.StringIO(text), dialect), start=1):
+            rows.append(_Row(row, n))
             if len(rows) > MAX_ROWS + 1:
                 raise UploadError(f"too many rows: at most {MAX_ROWS:,} contacts per upload")
     except csv.Error as exc:
@@ -131,21 +148,55 @@ def _rows_csv(data: bytes) -> list[list[Any]]:
     return rows
 
 
-def _header_index(header: list[Any]) -> tuple[int, int]:
-    names = [_cell(h).lower().strip(" :*") for h in header]
+def phone_from_cell(raw: Any) -> str:
+    """The number in a cell as people type it: "07700 900106 / 07700 900199" (the first one) or
+    "07700 900107 (after 5pm)". "" when there is none."""
+    if phone := to_e164(raw):
+        return phone
+    for part in re.findall(r"(?:\+|\b)\d[\d \-.()]{7,}\d", _cell(raw)):
+        part = re.split(r"\s+\(\D*\d{0,2}\D*$|\s{2,}", part)[0]
+        if (phone := to_e164(part)) and not is_extension(phone):
+            return phone
+    return ""
 
-    def find(options: tuple[str, ...]) -> int:
-        for i, n in enumerate(names):
-            if n in options:
-                return i
-        return -1
 
-    phone, name = find(_PHONE_HEADERS), find(_NAME_HEADERS)
-    if phone < 0:
-        raise UploadError("no Phone column: the first row must name the columns, e.g. Name, Phone")
-    if name < 0:
-        raise UploadError("no Name column: the first row must name the columns, e.g. Name, Phone")
-    return name, phone
+def tidy_name(raw: Any) -> str:
+    """As it should be spoken: "KHAN, SARAH" → "Sarah Khan". Mixed case is left as typed."""
+    name = _cell(raw)[:100]
+    if re.fullmatch(r"[^\W\d][\w'\u2019 -]*,\s*[^\W\d][\w'\u2019 -]*", name):
+        last, first = (p.strip() for p in name.split(",", 1))
+        if first.lower().strip(".") not in ("jr", "sr", "phd", "md", "rn", "rgn", "bsc", "msc", "mr", "mrs", "ms", "dr"):
+            name = f"{first} {last}"
+    if any(w != w.upper() and w != w.lower() for w in name.split()):
+        return " ".join(name.split())                  # typed with care: McDonald, JP Morgan
+    return " ".join(re.sub(r"(?<=['\u2019-])\w", lambda m: m.group().upper(), w[0].upper() + w[1:].lower())
+                    for w in name.split())
+
+
+def _header_index(header: list[Any]) -> tuple[list[int], int]:
+    """(the name column, or the first and last name columns; the phone column), -1 = none."""
+    names = [" ".join(re.sub(r"[^\w]+", " ", _cell(h).lower().replace("_", " ")).split()) for h in header]
+
+    def find(options: tuple[str, ...], used: int = -1) -> int:
+        return next((i for o in options for i, n in enumerate(names) if n == o and i != used), -1)
+
+    phone = find(_PHONE_HEADERS)
+    first, last, name = find(_FIRST_HEADERS), find(_LAST_HEADERS), find(_NAME_HEADERS, phone)
+    parts = [i for i in (first, last) if i >= 0]
+    return (parts if first >= 0 or name < 0 else [name]), phone
+
+
+def _find_header(rows: list[list[Any]]) -> int:
+    """The row that names the columns: usually the first, but a title may be above it."""
+    for i, row in enumerate(rows[:HEADER_ROWS]):
+        name, phone = _header_index(row)
+        if name and phone >= 0:
+            return i
+    top = [", ".join(c for c in map(_cell, r) if c)[:120] for r in rows[:1]]
+    name, phone = _header_index(rows[0])
+    missing = "Phone" if phone < 0 else "Name"
+    raise UploadError(f"no {missing} column: one row at the top must name the columns, e.g. Name, Phone. "
+                      f"This file starts with: {top[0] or '(blank)'}")
 
 
 def parse_contacts(filename: str, data: bytes) -> dict[str, Any]:
@@ -168,18 +219,20 @@ def parse_contacts(filename: str, data: bytes) -> dict[str, Any]:
     rows = [r for r in rows if any(_cell(c) for c in r)]          # blank lines don't count
     if not rows:
         raise UploadError("the file has no rows")
-    header, body = rows[0], rows[1:]
-    name_i, phone_i = _header_index(header)
+    at = _find_header(rows)
+    header, body = rows[at], rows[at + 1:]
+    name_cols, phone_i = _header_index(header)
     extra_cols = [(i, _cell(h)[:40]) for i, h in enumerate(header)
-                  if i not in (name_i, phone_i) and _cell(h)][:MAX_EXTRA]
+                  if i not in (*name_cols, phone_i) and _cell(h)][:MAX_EXTRA]
     out: list[dict[str, Any]] = []
     invalid: list[dict[str, Any]] = []
     seen: set[str] = set()
     dup = 0
-    for n, row in enumerate(body, start=2):                       # row 1 is the header
+    for row in body:
+        n = row.n
         raw_phone = row[phone_i] if phone_i < len(row) else ""
-        name = _cell(row[name_i] if name_i < len(row) else "")[:100]
-        phone = to_e164(raw_phone)
+        name = tidy_name(" ".join(_cell(row[i]) for i in name_cols if i < len(row)))
+        phone = phone_from_cell(raw_phone)
         if not phone:
             shown = _cell(raw_phone)[:30]
             invalid.append({"row": n, "reason": f"not a valid phone number ({shown or 'empty'})"})

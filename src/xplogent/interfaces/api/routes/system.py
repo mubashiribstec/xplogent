@@ -354,6 +354,7 @@ async def test_model(body: dict) -> dict:
     For OpenRouter it also reports the key's free-model requests left today."""
     import time
 
+    from xplogent.providers import key_health
     from xplogent.providers.base import Message, Role, StreamKind, ToolSpec
     from xplogent.providers.diagnose import diagnose
     from xplogent.providers.registry import build_provider
@@ -380,6 +381,7 @@ async def test_model(body: dict) -> dict:
             try:
                 picked = pick_quick_model(await asyncio.wait_for(provider.model_entries(), timeout=15))
             except Exception as exc:  # noqa: BLE001 - a refused key shows up here first
+                key_health.note_failure(exc, spec)
                 return {**out, **diagnose(exc, spec)}
             if not picked:
                 return {**out, "code": "no_models", "reason": "The gateway lists no chat models for this key.",
@@ -392,6 +394,7 @@ async def test_model(body: dict) -> dict:
                 out["quota"] = quota
             except Exception as exc:  # noqa: BLE001 - the chat test below says more
                 if getattr(getattr(exc, "response", None), "status_code", 0) == 401:
+                    key_health.note_failure(exc, spec)
                     return {**out, **diagnose(exc, spec)}
         messages = [Message(role=Role.SYSTEM, content="You are a phone agent for a small company. Keep replies "
                             "short. Use book_callback when the caller asks to be called back."),
@@ -412,6 +415,7 @@ async def test_model(body: dict) -> dict:
 
         await asyncio.wait_for(run(), timeout=float(body.get("timeout") or 60))
         done = time.monotonic()
+        key_health.note_success(spec)
         calls = [{"name": c.name, "arguments": c.arguments} for c in (getattr(final, "tool_calls", None) or [])]
         reply = ("".join(text) or getattr(final, "content", "") or "").strip()
         return {**out, "ok": bool(reply or calls), "reply": reply[:300], "tool_call": calls[0] if calls else None,
@@ -419,6 +423,7 @@ async def test_model(body: dict) -> dict:
                 **({} if reply or calls else {"code": "empty", "reason": "The model answered with nothing.",
                                                "fix": "Retry, or pick another model."})}
     except Exception as exc:  # noqa: BLE001 - explained to the user
+        key_health.note_failure(exc, spec)
         return {**out, **diagnose(exc, spec, quota)}
     finally:
         with contextlib.suppress(Exception):

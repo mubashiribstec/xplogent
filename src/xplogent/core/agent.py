@@ -21,6 +21,7 @@ from xplogent.core.logging import get_logger
 from xplogent.core.retry import RETRYABLE, RetryPolicy, classify_error
 from xplogent.core.smalltalk import is_small_talk
 from xplogent.memory.manager import MemoryManager
+from xplogent.providers import key_health
 from xplogent.providers.base import Message, Provider, Role, StreamKind
 from xplogent.safety.approval import ApprovalRequest, SafetyManager
 from xplogent.skills.manager import SkillManager
@@ -342,6 +343,7 @@ class Agent:
                 kind = classify_error(exc)
                 if emitted or kind not in RETRYABLE or attempt >= policy.max_attempts:
                     self.last_exception = exc
+                    key_health.note_failure(exc, f"{getattr(self.provider, 'name', '')}:{getattr(self.provider, 'model', '')}")
                     _log.warning("provider error for agent %s: %s", self.name, exc)
                     await self._emit(EventType.ERROR, message=_explain(exc, self.provider))
                     return None

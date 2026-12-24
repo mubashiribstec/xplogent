@@ -599,7 +599,8 @@ details.card[open] > summary { margin-bottom: var(--s3); }
 .onboard .step-dot { flex: 1; height: 4px; border-radius: var(--r-full); background: var(--border); }
 .onboard .step-dot.on { background: var(--accent); }
 .provider-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: var(--s2); }
-.provider-grid .opt { border: 1px solid var(--border-strong); border-radius: var(--r2); padding: var(--s3); cursor: pointer; transition: var(--t); }
+.provider-grid .opt { border: 1px solid var(--border-strong); border-radius: var(--r2); padding: var(--s3); cursor: pointer; transition: var(--t);
+  background: none; color: inherit; font: inherit; text-align: left; }
 .provider-grid .opt:hover { border-color: var(--faint); }
 .provider-grid .opt.sel { border-color: var(--accent); background: var(--accent-weak); }
 .tour-hole { position: fixed; z-index: var(--z-overlay); border-radius: var(--r3); pointer-events: none;
