@@ -18,7 +18,7 @@ from xplogent.providers import key_health
 from xplogent.providers.base import Message, Role, StreamEvent, StreamKind
 from xplogent.voip import caller_says
 from xplogent.voip.amd import MachineDetector
-from xplogent.voip.brain import OPT_OUT_LINE, CallBrain
+from xplogent.voip.brain import OPT_OUT_LINE, PUT_THROUGH_LINE, CallBrain
 from xplogent.voip.engine import THINKING_LINES
 from xplogent.voip.service import finalize_call, opening_greeting
 from xplogent.voip.upload import UploadError, parse_contacts, phone_from_cell, tidy_name
@@ -95,8 +95,24 @@ async def test_the_agent_apologises_and_ends_without_arguing():
 # ── "Put me through": a lead must not be dropped ─────────────────────────────
 async def test_saying_it_will_transfer_transfers():
     brain = CallBrain(ScriptedProvider([said("Of course, I'll put you through to a recruiter now.")]), can_transfer=True)
-    [s async for s in brain.respond("Yes please, put me through.")]
+    [s async for s in brain.respond("Yes please, that sounds good.")]
     assert brain.state.transfer
+
+
+@pytest.mark.parametrize("asked", ["Yes please put me through.", "Can I speak to a real person please?"])
+async def test_put_me_through_is_done_at_once(asked):
+    model = ScriptedProvider([said("I'm sorry, but I can't put you through.")])
+    brain = CallBrain(model, can_transfer=True)
+    assert [s async for s in brain.respond(asked)] == [PUT_THROUGH_LINE]
+    assert brain.state.transfer and asked in brain.state.transfer_reason and len(model._replies) == 1
+
+
+@pytest.mark.parametrize("asked", ["Can I speak to someone about a job?", "Am I speaking to a real person?",
+                                   "Don't put me through to anyone", "Can you put me through tomorrow?"])
+async def test_other_questions_stay_with_the_agent(asked):
+    brain = CallBrain(ScriptedProvider([said("Which job is it about?")]), can_transfer=True)
+    assert [s async for s in brain.respond(asked)] == ["Which job is it about?"]
+    assert not brain.state.transfer
 
 
 @pytest.mark.parametrize("reply", ["Would you like me to put you through?", "If you like, I'll transfer you.",

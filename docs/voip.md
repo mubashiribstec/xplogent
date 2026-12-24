@@ -777,6 +777,8 @@ A slow or forgetful model must not lose these, so Xplogent listens for them itse
   "Don't call me before five" is not an opt-out.
 - **"I'll put you through now":** if the agent says it, the transfer happens, even if the model
   forgot to ask for it.
+- **"Put me through" or "a real person, please":** done at once in the standard mode, if someone can take
+  the call and no required detail is missing. "Can I speak to someone about a job?" still goes to the agent.
 - **"Put me through" or "ring me next week", and the call ends first:** the person goes on the
   recruiters' callback list with their own words, instead of being redialled as unanswered.
 - **"Not interested" or "wrong number", and they hang up:** recorded as that, so they aren't redialled.

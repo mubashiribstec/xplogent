@@ -393,6 +393,7 @@ RECORD_TOOLS = frozenset({"log_outcome", "book_callback", "record_field", "looku
 _END = object()
 
 
+PUT_THROUGH_LINE = "Of course, I'll put you through now. One moment."
 OPT_OUT_LINE = "I'm sorry to have bothered you. I've taken you off our list and we won't call you again. Goodbye."
 
 
@@ -750,6 +751,14 @@ class CallBrain:
             self.sentences_said += 1
             yield OPT_OUT_LINE
             self.state.end = True             # not when they talk over it: they have more to say
+            return
+        if (self.can_transfer and not self.state.transfer and not self.state.transfer_failed
+                and caller_says.wants_through(caller_text)
+                and not (self.fields is not None and self.fields.missing())):
+            self.history.append(Message(role=Role.ASSISTANT, content=PUT_THROUGH_LINE))
+            self.sentences_said += 1
+            yield PUT_THROUGH_LINE
+            self._run_tool("transfer_to_human", {"reason": f"they asked: “{caller_text.strip()[:160]}”"})
             return
         knowledge: list[str] = []
         if self.retrieve is not None:

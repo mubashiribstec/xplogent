@@ -62,6 +62,20 @@ def asks_for_person(text: str) -> bool:
     return any(_PERSON.search(part) and not _NOT_PERSON.search(part) for part in re.split(r"(?<=[.!?])\s+", text))
 
 
+_THROUGH = re.compile(
+    r"\b(?:put|patch)\s+me\s+(?:straight\s+)?through\b|\b(?:transfer|connect)\s+me\b"
+    r"|\b(?:speak|talk)\s+(?:to|with)\s+(?:a|an)\s+(?:(?:real|actual|live)\s+(?:person|human)|human)\b", re.I)
+
+
+def wants_through(text: str) -> bool:
+    """"Put me through", "a real person, please": nothing to discuss. "Can I speak to someone about
+    a job?" is not: the agent may well be able to help."""
+    text = _plain(text)
+    return any(_THROUGH.search(part) and not _NOT_PERSON.search(part)
+               and not re.search(r"\b(?:if|before|later|tomorrow|another\s+time)\b", part, re.I)
+               for part in re.split(r"(?<=[.!?])\s+", text))
+
+
 def asks_for_callback(text: str) -> bool:
     text = _plain(text)
     return bool(_CALL_BACK.search(text)) and not re.search(r"\b(?:don'?t|do\s+not|never|stop)\b", text, re.I)
