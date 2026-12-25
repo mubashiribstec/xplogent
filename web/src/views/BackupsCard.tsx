@@ -7,7 +7,7 @@ import {
 import { Badge, Button, Callout, Card, ResultLine } from "../ui";
 import { useConfirm } from "../ui/confirm";
 
-const size = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
+const size = (n: number) => (!n ? "none" : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 const when = (t: number) => new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 const KIND = { nightly: "Nightly", backup: "By hand", "before-restore": "Before a restore" };
 
@@ -65,7 +65,7 @@ export function BackupsCard({ docker, flash, reload }: { docker: boolean; flash:
           These copies are on the same server, so download one now and then and keep it somewhere else.</p>}
       </Card>
 
-      <Card title="Backups on this server" description="They hold every call and your API keys: keep a downloaded one private.">
+      <Card title="Backups on this server" description="They hold every call, and the nightly ones your API keys too: keep a downloaded one private.">
         <table className="data-table">
           <thead><tr><th>Made</th><th>Kind</th><th>Size</th><th><span className="sr-only">Actions</span></th></tr></thead>
           <tbody>
