@@ -58,7 +58,7 @@ is "$(login omar a-good-long-password | j 'd["ok"]')" False "a new, empty server
 "$H" restore /tmp/nightly.tar.gz
 ME=$(login omar a-good-long-password | j 'd["token"]')
 is "$(api GET /voip/playbook "$ME" | j 'd["content"].strip()')" "# Ask about shifts" "playbook back"
-is "$(api GET /config/full "$ME" | j 'd["secrets"]["DEEPGRAM_API_KEY"], d["voip"]["company"]')" "(True, 'Acme Care')" "API key and settings back"
+is "$(api GET /config/full "$ME" | j 'd["secrets"]["DEEPGRAM_API_KEY"], d["voip"]["company"]')" "True Acme Care" "API key and settings back"
 (cd "$D/deploy/docker" && docker compose exec -T xplogent python -c "
 import sqlite3; c=sqlite3.connect('/data/xplogent.db')
 assert '447700900123' in str(c.execute('select * from dnc').fetchall()); print('OK   do-not-call list back,', c.execute('pragma integrity_check').fetchone()[0])")
