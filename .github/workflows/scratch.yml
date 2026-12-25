@@ -1,0 +1,15 @@
+name: Scratch upgrade check
+on: { push: { branches: ["claude/scratch-upgrade-check"] } }
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -q -f deploy/docker/Dockerfile -t xplogent:new . 
+      - run: bash scratch/upgrade.sh
+      - run: |
+          cd scratch && npm init -y >/dev/null && npm i playwright-core >/dev/null && node shots.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots, path: scratch/shots, retention-days: 1 }
