@@ -87,7 +87,7 @@ def create_app():
 
     @app.middleware("http")
     async def _auth_mw(request, call_next):
-        path = request.url.path
+        path = request.scope["path"]         # decoded, exactly what the router will match
         # Carrier/webhook callbacks come from servers (no browser Origin) and authenticate
         # with their own path secret, so they skip the browser checks too.
         if not path.startswith(deps.WEBHOOK_PREFIXES) and path not in deps.CRM_SIGNED_PATHS:
