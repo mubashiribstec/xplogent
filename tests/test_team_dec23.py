@@ -150,7 +150,7 @@ def test_a_call_that_ends_after_a_failed_transfer_is_still_written_up():
     def failed(brain):
         brain.state.transfer_failed = True
     res, row, _, _ = ended(failed, ["Hello, is that the agency?"])
-    assert res["outcome"] == "transfer_failed" and row["status"] == "ended"
+    assert res["outcome"] == "recruiter_callback" and row["status"] == "ended"   # nobody took it: ring them
     assert "is that the agency" in row["summary"]
 
 

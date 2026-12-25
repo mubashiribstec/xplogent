@@ -8,6 +8,7 @@ takes over — the same way whatever the phone line.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -17,6 +18,14 @@ from typing import Any
 
 from xplogent.voip.brain import CallBrain
 from xplogent.voip.engine import TRANSFER_FAILED_LINE, CallSession  # noqa: F401 - re-exported
+
+_JOBS: set[asyncio.Future] = set()
+
+
+def _job_done(job: asyncio.Future) -> None:
+    _JOBS.discard(job)
+    if not job.cancelled():
+        job.exception()                  # already told to the caller and on the call's timeline
 
 
 @dataclass
@@ -52,9 +61,18 @@ class LiveCall:
         resumes and apologises); a later failure is reported by the transport."""
         if self.transfer_to is None:
             raise ValueError("this call can't be transferred")
+        if self.session.transfer_pending:
+            raise ValueError("this call is already being put through")
         await self.session.hush()
-        await self.session.start_transfer(lambda: self.transfer_to(number),
-                                          "transferred from the dashboard")
+        job = asyncio.ensure_future(self.session.start_transfer(
+            lambda: self.transfer_to(number), "transferred from the dashboard"))
+        # Asking the employee first takes a while: report an early failure, don't wait for the rest.
+        done, _ = await asyncio.wait({job}, timeout=3)
+        if done:
+            job.result()
+        else:
+            _JOBS.add(job)
+            job.add_done_callback(_job_done)
 
     async def say(self, text: str) -> None:
         await self.session.say(text)

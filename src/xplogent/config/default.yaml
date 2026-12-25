@@ -215,6 +215,9 @@ voip:
   disclose_ai: true                # system injects the AI disclosure into the greeting if the greeting text doesn't already contain it (UK/EU transparency); set false only where disclosure is handled another way
   model: ""                        # LLM for calls; blank = use `model`. Pick a small fast streaming model.
   transfer_number: ""              # human hand-off number (E.164), e.g. +15551234567
+  transfer:                        # on a SIP line (PBX extension or trunk); a Telnyx transfer connects straight away
+    announce: true                 # whoever picks up hears one line (who is calling, which job), then they are connected
+    ring_s: 30                     # how long to ring; not picked up = the agent goes back to the caller
   connection_id: ""                # Telnyx Voice API (Call Control) application ID
   telnyx_public_key: ""            # Telnyx portal public key: webhooks must carry a valid Ed25519 signature
   from_number: ""                  # your Telnyx number (E.164), caller ID for outbound calls

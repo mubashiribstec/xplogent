@@ -36,6 +36,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 from xplogent.core.logging import get_logger
 from xplogent.voip.telephony.rtp import (  # noqa: F401 - re-exported
@@ -183,10 +184,19 @@ class SipCall:
     remote_ended: bool = False
     dial_returned: bool = False          # dial() already answered "calling": report the end separately
     supervisor: asyncio.Task | None = None
+    picked_up: bool = False              # an employee has taken this call (announced transfer)
+    asked: asyncio.Future | None = None  # a call to an employee (announced transfer): "" = picked up, else why not
+    ring_s: float = 0.0                 # how long to let it ring (0 = the line's setting)
+    rang: bool = False                  # it rang (180/183) before it was answered
+    connected_to: str = ""              # who the phone system says we now talk to (a queue: the employee)
     peer: tuple[str, int] | None = None  # where this call's SIP signalling comes from
 
 
 SessionFactory = Callable[..., Any]
+
+
+class _AskFailed(Exception):
+    """The employee was rung and doesn't have the call (busy, no answer, hung up)."""
 
 
 def dns_problem(name: str) -> str:
@@ -240,6 +250,11 @@ class SipTrunk(asyncio.DatagramProtocol):
         """How dialling through this line is named in results: the trunk keeps its
         historical ``sip`` name; the extension line is ``extension``."""
         return "sip" if self.line == "trunk" else self.line
+
+    @property
+    def busy_calls(self) -> int:
+        """Calls that count towards ``max_calls``: telling an employee about one is part of it."""
+        return sum(c.asked is None for c in self.calls.values())
 
     @property
     def domain(self) -> str:
@@ -303,7 +318,7 @@ class SipTrunk(asyncio.DatagramProtocol):
                 "registered_at": self.reg_ok_at, "expires": self.reg_expires,
                 "server": f"{self.s.server}:{self.s.port}", "username": self.s.username,
                 "local_port": self.s.local_port, "contact_ip": self.contact_ip,
-                "rtp": f"{self.s.rtp_start}-{self.s.rtp_end}", "calls": len(self.calls),
+                "rtp": f"{self.s.rtp_start}-{self.s.rtp_end}", "calls": self.busy_calls,
                 "max_calls": self.s.max_calls, **self.busy_summary(),
                 "last_error": self.last_error}
 
@@ -608,6 +623,12 @@ class SipTrunk(asyncio.DatagramProtocol):
                          req.call_id[:12], addr[0])
             self._reply(req, addr, 481, "Call/Transaction Does Not Exist")
             return
+        if call is not None and call.asked is not None and method in ("INVITE", "UPDATE"):
+            # A queue answers with hold music; when an employee takes the call the phone system
+            # sends their name and number.
+            who = user_of(req.get("P-Asserted-Identity") or req.get("Remote-Party-ID"))
+            if who and who != call.number:
+                call.connected_to = who
         if method == "OPTIONS":
             self._reply(req, addr, 200, "OK")
         elif method == "INVITE":
@@ -677,7 +698,7 @@ class SipTrunk(asyncio.DatagramProtocol):
                 self._reply(req, addr, 480, "Temporarily Unavailable")
                 return
             test_only = True        # agent off, but one of the test extensions: answer as a test
-        if len(self.calls) >= self.s.max_calls:
+        if self.busy_calls >= self.s.max_calls:
             self.busy_at = [t for t in self.busy_at if t > time.time() - 86400][-999:] + [time.time()]
             _log.warning("SIP %s line full (%s calls): caller %s got busy", self.line,
                          self.s.max_calls, user_of(req.get("From")) or "?")
@@ -770,7 +791,7 @@ class SipTrunk(asyncio.DatagramProtocol):
     # -- outbound calls ------------------------------------------------------------------------
     async def dial(self, number: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """Call ``number`` through the trunk. Returns once it rings (or fails early)."""
-        if len(self.calls) >= self.s.max_calls:
+        if self.busy_calls >= self.s.max_calls:
             return {"ok": False, "error": f"too many calls on the SIP {self.line} line right now"}
         target = re.sub(r"[^\d+*#]", "", number)
         caller = self.s.caller_id or self.s.username
@@ -792,10 +813,136 @@ class SipTrunk(asyncio.DatagramProtocol):
             return {"ok": True, "via": self.via_name, "call": {"sip_call_id": call.call_id},
                     "state": "calling"}
 
+    # -- the announced transfer: ask the employee first (voip/handover.py) ----------------------
+    async def _ring_employee(self, number: str, name: str, ring_s: float) -> SipCall:
+        """A second call from this line, to the employee. ``call.asked`` says how it went."""
+        target = re.sub(r"[^\d+*#]", "", number)
+        shown = re.sub(r"[^\w .'-]", "", f"AI {name}".strip())[:40]
+        leg = SipCall(call_id=f"{secrets.token_hex(10)}@xplogent", local_tag=new_tag(), outbound=True,
+                      local_uri=f'"{shown}" <sip:{self.s.username}@{self.domain}>',
+                      remote_uri=f"<sip:{target}@{self.domain}>", number=target, peer=self.server_addr,
+                      asked=asyncio.get_running_loop().create_future(), ring_s=ring_s)
+        leg.rtp = await self._open_rtp(PCMU, {}, self.server_addr)
+        self.calls[leg.call_id] = leg
+        self._spawn(self._outbound(leg, asyncio.get_running_loop().create_future()))
+        return leg
+
+    async def _announced_transfer(self, call: SipCall, number: str, opts: dict[str, Any], text: str,
+                                  name: str) -> None:
+        """Ring the employee (or their queue), tell whoever picks up who is calling, connect the
+        two. Raises when nobody picks up (the agent then goes back to the caller)."""
+        from xplogent.voip import handover
+
+        session = call.session
+        ready = self._spawn(handover.speech(session.tts, text))
+        company = None
+        leg: SipCall | None = None
+        try:
+            leg = await self._ring_employee(number, name, opts["ring_s"])
+            session.transfer_unconfirmed = True
+            session.transfer_allow(2 * opts["ring_s"] + 30)
+            session.event("transfer_ring", number)
+            company = self._spawn(handover.keep_company(session, lambda: leg.picked_up))
+            told = await self._tell_employee(leg, session, ready, opts["ring_s"])
+            session.event("transfer_announced" if told else "transfer_queued", leg.connected_to or number)
+        except _AskFailed as exc:                    # they were reached (or tried): not taken
+            session.event("transfer_not_taken", str(exc))
+            raise RuntimeError(str(exc)) from None
+        except Exception as exc:  # noqa: BLE001 - the announcement is a courtesy: never lose the transfer to it
+            _log.warning("could not announce the transfer to %s (%s): connecting directly", number, exc)
+            session.event("transfer_unannounced", str(exc)[:120])
+            if leg is not None:
+                await self.hangup(leg)
+            leg = None
+        finally:
+            for task in (company, ready):
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.wait({task})
+            if leg is not None and not leg.meta.get("accepted"):
+                self._spawn(self.hangup(leg))
+        await session.hush_line()
+        session.transfer_unconfirmed = False
+        session.transfer_allow(30)
+        if leg is not None:
+            try:
+                await self.refer(call, number, replaces=leg)
+                self._spawn(self._leave_employee(leg, session))
+                return
+            except Exception as exc:  # noqa: BLE001 - no attended transfer here: ring them once more, directly
+                _log.warning("attended transfer refused (%s): using a direct one", exc)
+                await self.hangup(leg)
+        await self.refer(call, number)
+
+    async def _tell_employee(self, leg: SipCall, session: Any, ready: asyncio.Task, ring_s: float) -> bool:
+        """Wait until somebody picks up and say the line to them. False: the queue answered but
+        never said that an employee did, so the caller takes our place in it. Raises ``_AskFailed``
+        when nobody has the call."""
+        from xplogent.voip.handover import PICKUP_PAUSE_S, QUEUE_ANSWER_S, QUEUE_REPEAT_S
+
+        loop = asyncio.get_running_loop()
+        assert leg.asked is not None and leg.rtp is not None
+
+        def still_on() -> None:
+            if session.finished.is_set():
+                raise _AskFailed("the caller hung up")
+            if not session.transfer_pending:
+                raise _AskFailed("it took too long")
+            if leg.state == "ended" and not (leg.asked.done() and leg.asked.result()):
+                raise _AskFailed("they hung up")
+
+        async def pause(seconds: float) -> None:
+            until = loop.time() + seconds
+            while (left := until - loop.time()) > 0:
+                still_on()
+                await asyncio.sleep(min(0.05, left))
+            still_on()
+
+        started = loop.time()
+        while not leg.asked.done():
+            still_on()
+            await asyncio.wait({leg.asked}, timeout=0.05)
+        if why := leg.asked.result():
+            # Busy, no answer, declined: the employee's side. Anything else is the line's: connect directly.
+            if re.search(r": (?:404|408|410|480|486|487|600|603|604)\b", why):
+                raise _AskFailed("busy" if " 486" in why or " 600" in why else "no answer")
+            raise RuntimeError(why)
+        if not leg.rang and loop.time() - started < QUEUE_ANSWER_S:
+            session.event("transfer_in_queue", leg.number)
+            until, again = loop.time() + ring_s, 0.0
+            while not leg.connected_to:
+                if loop.time() >= until:
+                    leg.meta["accepted"] = True
+                    return False
+                if ready.done() and loop.time() >= again:
+                    # Nobody hears this over the music, except an employee we weren't told about.
+                    await leg.rtp.send_audio(ready.result())
+                    again = loop.time() + len(ready.result()) / 8000 + QUEUE_REPEAT_S
+                await pause(0.05)
+            await leg.rtp.clear()
+        leg.picked_up = True
+        session.event("transfer_answered", leg.connected_to or leg.number)
+        audio = await ready
+        await pause(PICKUP_PAUSE_S)
+        await leg.rtp.send_audio(audio)
+        await pause(len(audio) / 8000 + 0.1)
+        leg.meta["accepted"] = True
+        return True
+
+    async def _leave_employee(self, leg: SipCall, session: Any) -> None:
+        """Our call to the employee ends once they have the caller (or it failed after all)."""
+        while session.transfer_pending and not session.finished.is_set() and leg.state == "confirmed":
+            await asyncio.sleep(0.1)
+        await self.hangup(leg)
+
     def _not_answered(self, call: SipCall, early: asyncio.Future, why: str) -> None:
         """It rang, then failed (busy, no answer), or failed after dial() stopped waiting (6 s,
         no 180/183): the dial already returned, so tell the service (a campaign item waits for
         this, the CRM hears the outcome, the manual dial lock is released)."""
+        if call.asked is not None:                     # an employee: the announced transfer handles it
+            if not call.asked.done():
+                call.asked.set_result(why)
+            return
         if (early.done() or call.dial_returned) and self.service is not None \
                 and hasattr(self.service, "not_answered"):
             try:
@@ -829,6 +976,7 @@ class SipTrunk(asyncio.DatagramProtocol):
             nonlocal heard
             heard = True
             if resp.status in (180, 183):
+                call.rang = True
                 call.remote_tag = header_param(resp.get("To"), "tag") or call.remote_tag
                 settle({"ok": True, "via": self.via_name, "call": {"sip_call_id": call.call_id},
                         "state": "ringing"})
@@ -842,7 +990,7 @@ class SipTrunk(asyncio.DatagramProtocol):
 
         timer = self._spawn(self._ring_timeout(call))
         try:
-            req, resp, call.cseq = await self._with_auth(build, 1, timeout=self.s.ring_timeout + 10,
+            req, resp, call.cseq = await self._with_auth(build, 1, timeout=(call.ring_s or self.s.ring_timeout) + 10,
                                                           on_provisional=provisional,
                                                           on_error_ack=ack_error)
         except Exception as exc:  # noqa: BLE001
@@ -867,12 +1015,19 @@ class SipTrunk(asyncio.DatagramProtocol):
         call.remote_uri = resp.get("To")
         call.remote_target = uri_of(resp.get("Contact")) or uri
         call.route_set = list(reversed(record_routes(resp)))
+        too_late = call.state == "ended"          # answered as we were cancelling: say goodbye properly
         call.state = "confirmed"
         ack = self._request("ACK", call.remote_target, from_=f"{call.local_uri};tag={call.local_tag}",
                             to=call.remote_uri, call_id=call.call_id, cseq=call.cseq,
                             routes=call.route_set)
-        self._acks[call.call_id] = (ack.encode(), self.server_addr)
         self._send(ack, self.server_addr)
+        if too_late:
+            call.state, call.bye_sent = "ended", True
+            settle({"ok": False, "error": "cancelled"})
+            with contextlib.suppress(Exception):
+                await self._transact(self._in_dialog(call, "BYE"), timeout=8)
+            return
+        self._acks[call.call_id] = (ack.encode(), self.server_addr)
         try:
             answer = parse_sdp(resp.body)
         except ValueError:
@@ -889,6 +1044,11 @@ class SipTrunk(asyncio.DatagramProtocol):
             # PBX's address before NAT) must not stay latched as the caller's source.
             call.rtp.renegotiate(answer["ip"], int(answer["port"]))
         call.rtp.flush_inbox()                    # ringback heard while it rang: not speech
+        if call.asked is not None:                # an employee: no agent on this call, only the message
+            call.rtp.start()
+            if not call.asked.done():
+                call.asked.set_result("")
+            return
         settle({"ok": True, "via": self.via_name, "call": {"sip_call_id": call.call_id},
                 "state": "answered"})
         info = {"direction": "outbound", "from": self.s.caller_id or self.s.username, "to": call.number,
@@ -896,7 +1056,7 @@ class SipTrunk(asyncio.DatagramProtocol):
         await self._start_session(call, info)
 
     async def _ring_timeout(self, call: SipCall) -> None:
-        await asyncio.sleep(self.s.ring_timeout)
+        await asyncio.sleep(call.ring_s or self.s.ring_timeout)
         if call.state == "early" and call.invite is not None:
             await self._cancel(call)
 
@@ -934,10 +1094,14 @@ class SipTrunk(asyncio.DatagramProtocol):
                 await self._transact(self._in_dialog(call, "BYE"), timeout=8)
         await self._end(call)
 
-    async def refer(self, call: SipCall, number: str) -> None:
-        """Ask the PBX/carrier to connect the caller to ``number`` (blind transfer)."""
+    async def refer(self, call: SipCall, number: str, replaces: SipCall | None = None) -> None:
+        """Ask the PBX/carrier to connect the caller to ``number`` (blind transfer), or to the
+        person we already have on the line there (attended: ``replaces`` is our call to them)."""
         target = number if number.lower().startswith("sip:") else \
             f"sip:{re.sub(r'[^0-9+*#]', '', number)}@{self.domain}"
+        if replaces is not None:                     # RFC 3891: the tags as the far end sees them
+            target += "?Replaces=" + quote(f"{replaces.call_id};to-tag={replaces.remote_tag};"
+                                           f"from-tag={replaces.local_tag}", safe="")
         resp = await self._transact(self._in_dialog(call, "REFER", [
             ("Refer-To", f"<{target}>"), ("Referred-By", f"<sip:{self.s.username}@{self.domain}>")]),
             timeout=8)
@@ -979,7 +1143,15 @@ class SipTrunk(asyncio.DatagramProtocol):
             target = resolve_transfer_number(v, number, transport="sip")
             if not target:
                 raise ValueError("no valid transfer number or extension")
-            await self.refer(call, target)
+            from xplogent.voip import handover
+
+            opts = handover.settings(v)
+            if not opts["announce"] or target.lower().startswith("sip:"):
+                await self.refer(call, target)
+                return
+            turns = (store.get_call(call.row_id) or {}).get("turns") or []
+            text = handover.briefing(call.brain, [t["text"] for t in turns if t["speaker"] == "caller"])
+            await self._announced_transfer(call, target, opts, text, handover.who(call.brain))
 
         async def ai_transfer(reason: str) -> None:     # failures: the session resumes
             # A campaign may name its own target (an extension or a FreePBX queue, e.g. 201 / 600).
@@ -1049,6 +1221,10 @@ class SipTrunk(asyncio.DatagramProtocol):
         if call.state == "ended":
             return
         call.state = "ended"
+        if call.asked is not None:
+            if not call.asked.done():
+                call.asked.set_result("the call ended")
+            self.traces.pop(call.call_id, None)
         self.calls.pop(call.call_id, None)
         self._acks.pop(call.call_id, None)
         if call.session is not None:

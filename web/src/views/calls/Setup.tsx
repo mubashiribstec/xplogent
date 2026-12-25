@@ -30,6 +30,15 @@ export function Setup({ cfg, status, mainModel, presets, secrets, save, toast }:
             onCommit={(v) => save({ company: v.trim() })} />
           <TextField label="Human hand-off number" value={cfg.transfer_number ?? ""} placeholder="+441134960000" inputMode="tel"
             hint="Rings when a caller asks for a person." onCommit={(v) => save({ transfer_number: v.trim() })} />
+          <div className="span-2">
+            <Switch checked={cfg.transfer?.announce ?? true} label="Tell the employee who is calling before connecting"
+              onChange={(on) => save({ transfer: { ...(cfg.transfer ?? {}), announce: on } })} />
+            <p className="fld-hint">Whoever picks up hears one line, such as “Call from Sarah Khan, interested in the Nurse job
+              at Leeds”, then the call is connected. Works with an extension, a ring group or a FreePBX queue that rings all
+              employees at once; for other queue types, set “Queue No Answer” to Yes in FreePBX. If nobody picks up, the
+              AI goes back to the caller and a recruiter is asked to ring them. PBX extension and SIP trunk only: a Telnyx
+              transfer connects straight away.</p>
+          </div>
         </div>
       </Card>
 

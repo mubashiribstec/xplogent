@@ -207,6 +207,7 @@ class CallSession:
         self.on_turn = on_turn
         self.on_events = on_events          # tool events after each reply (test calls)
         self.transfer_timeout_s = transfer_timeout_s
+        self.transfer_unconfirmed = False   # an employee is being asked: nobody has the caller yet
         # Keypad: digits in (collected, then given to the agent) and out (press_keys).
         self.send_dtmf = send_dtmf
         self.dtmf_keys = {str(k): str(v) for k, v in (dtmf_keys or {}).items()}
@@ -996,6 +997,14 @@ class CallSession:
             with contextlib.suppress(Exception):
                 await self.clear_audio()
 
+    async def hush_line(self) -> None:
+        """Stop a "thanks for holding" that is still playing: they are being connected."""
+        self._speak_gen += 1
+        self._speaking = False
+        if self.clear_audio:
+            with contextlib.suppress(Exception):
+                await self.clear_audio()
+
     async def end(self) -> None:
         """Hang up now (supervisor)."""
         await self._hangup("hung up from the dashboard")
@@ -1049,6 +1058,14 @@ class CallSession:
         if self.transfer_pending and (self._transfer_timer is None or self._transfer_timer.done()):
             self._transfer_timer = asyncio.create_task(self._transfer_watchdog())
 
+    def transfer_allow(self, seconds: float) -> None:
+        """Give the hand-over ``seconds`` from now before the watchdog resumes the agent."""
+        self.transfer_timeout_s = seconds
+        if self._transfer_timer is not None and not self._transfer_timer.done():
+            self._transfer_timer.cancel()
+            self._transfer_timer = None
+            self._arm_transfer_watchdog()
+
     def _transfer_attempt_done(self, job: asyncio.Future) -> None:
         """A transfer finished after its turn was cut off: a failure resumes the agent."""
         if job.cancelled() or job.exception() is None:
@@ -1074,13 +1091,15 @@ class CallSession:
         if not self.transfer_pending or self.finished.is_set():
             return
         self.event("transfer_failed", why)
-        self.transfer_pending = False
+        self.transfer_pending = self.transfer_unconfirmed = False
         st = self.brain.state
         st.transfer, st.transfer_failed = False, True
         if st.outcome == "transferred":
             st.outcome = ""
         st.events.append(f"transfer failed: {why}" if why else "transfer failed")
         self.brain.paused = False
+        # Waiting for a colleague may have used up the call: leave time to arrange the call back.
+        self.max_call_s = max(self.max_call_s, time.time() - self.started + 60)
         if hasattr(self.brain, "said"):
             self.brain.said(TRANSFER_FAILED_LINE)
         if asyncio.current_task() is self._turn_task:   # called from the agent's own turn
@@ -1220,6 +1239,8 @@ class CallSession:
     async def _watch_tick(self) -> bool:
         """One watchdog pass; True when the call has been ended."""
         now = time.time()
+        if self.transfer_pending:           # never cut off on the way to a person: that has its own limit
+            return False
         if now - self.started > self.max_call_s:
             await self._prompt("I'm sorry, we've reached the time limit for this call. "
                                "Goodbye.", interrupt=True, wait=True)

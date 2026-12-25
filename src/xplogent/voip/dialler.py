@@ -174,7 +174,7 @@ def campaign_brief(c: dict[str, Any], base: dict[str, Any] | None = None, *, tes
     # The person's brief is kept between tries: what the campaign says comes from the campaign as
     # it is now, or a cleared opening line or an old rate of pay would live on in the retries.
     kept = {k: v for k, v in (base or {}).items() if k not in ("opening", "agent_name", "faq", "campaign_script")}
-    b: dict[str, Any] = {**kept, "campaign_id": c["id"],
+    b: dict[str, Any] = {**kept, "campaign_id": c["id"], "campaign_name": str(c.get("name") or ""),
                          "max_call_seconds": int(c.get("max_call_seconds") or (240 if is_upload(c) else 480)),
                          "per_call_cost_cap": float(c.get("per_call_cost_cap") or 0)}
     if is_upload(c):

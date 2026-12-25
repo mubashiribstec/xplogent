@@ -542,21 +542,42 @@ outbound. It comes from Xplogent's own database, so it works with or without the
 
 Older calls leave it blank. Your filter choices are remembered in this browser.
 
-## Transfers: how the employee knows it came from the AI
+## Transfers: how the employee knows who is calling
 
-The AI hands the call to the hand-off number (or the campaign's own transfer number) and leaves.
-On its own, the employee's phone shows only the caller's number, exactly like any other call.
-Label it in the phone system, so nobody has to guess:
+On a PBX extension or SIP trunk the AI rings the employee first, on a second call. Whoever picks up
+hears one line and is then connected; there is nothing to press:
 
-1. **A label on the phone screen (FreePBX, no change in Xplogent).** Create a *Ring Group* used only
-   for AI transfers, for example `650`, with your recruiters in it. Set its **CID Name Prefix** to
-   `AI INTERESTED `. The phone then shows "AI INTERESTED" with the number.
-2. **A spoken notice (optional).** Use a *Queue* instead of a ring group, with the same prefix and an
-   **Agent Announcement** such as "Transfer from the AI, interested candidate". Only the employee
-   hears it, when they pick up.
-3. In Xplogent, put that number (`650`) in the campaign's **Put interested people through to** field. Use a different one
-   for the general hand-off number, because people who ring in and ask for a person aren't
-   necessarily interested.
+> Call from Sarah Khan, interested in the Nurse job at Leeds.
+
+The name comes from the campaign or CRM (or what the caller said), the job from the vacancy or the
+campaign's name. Somebody who only asked for a person is announced as "Call from …, who asked for a
+person." The caller is told "Thanks for holding" now and then meanwhile.
+
+- **Nobody picks up** (`voip.transfer.ring_s`, 30 s), busy or declined: the AI goes back to the
+  caller and offers a call back. A failed transfer always ends up on the recruiter callback list,
+  even if the caller hangs up while waiting.
+- **Switch it off:** Setup → "Tell the employee who is calling before connecting"
+  (`voip.transfer.announce`). The caller is then connected straight away.
+- **Telnyx numbers:** the caller is connected straight away, with no announcement.
+
+**Which number to use** (Setup → Human hand-off number, or the campaign's **Put interested people
+through to**):
+
+| Target | What happens |
+|---|---|
+| An extension or a ring group | The line is said the moment somebody picks up. |
+| A FreePBX queue, strategy *ringall* (the default) | The queue answers with hold music. When an employee picks up, FreePBX sends their name and the line is said then. |
+| A FreePBX queue with another strategy (*rrmemory*, *leastrecent*…) | FreePBX sends the name while the phone still rings, so the caller joins the queue at that point and the line can be missed. Set **Queue No Answer** to *Yes* (Queue → General Settings): the line is then said to whoever picks up, with any strategy. |
+
+If the phone system never says who picked up, the line is repeated and the caller takes the AI's
+place in the queue after `ring_s`, so nobody is lost. The call's **Debug** view shows each step
+(`transfer_ring`, `transfer_in_queue`, `transfer_answered`, `transfer_announced`, or
+`transfer_queued`, `transfer_not_taken`).
+
+**A label on the phone screen as well (optional).** Set the queue's or ring group's **CID Name
+Prefix** in FreePBX to `AI INTERESTED `, and use that queue only for AI transfers. Use a different
+number for the general hand-off, because people who ring in and ask for a person aren't necessarily
+interested.
 
 What was said is in **Calls** and in the **CDR Report** as soon as the call has been handed over:
 search the caller's number for the reason, the summary, the transcript and the recording.

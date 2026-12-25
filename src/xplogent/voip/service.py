@@ -728,6 +728,9 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
     outcome, moving the campaign on); each later step may fail without taking the others with it."""
     st = brain.state
     before = store.get_call(call_id) or {}
+    if getattr(session, "transfer_unconfirmed", False):    # they hung up while the employee was being asked
+        st.transfer, st.transfer_failed = False, True
+        st.outcome = "" if st.outcome == "transferred" else st.outcome
     withheld = sum(ch.isdigit() for ch in contact_phone) < 2        # "anonymous", "Unavailable"
     if st.do_not_call and contact_phone and not withheld and not before.get("test"):
         store.add_dnc(contact_phone, "asked on call")
@@ -745,7 +748,17 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
     outcome = st.outcome or ("callback" if st.callback else
                              "transfer_failed" if st.transfer_failed else "abandoned")
     asked = str(getattr(st, "asked", "") or "")
-    if outcome in ("abandoned", "transfer_failed") and asked and not st.do_not_call and not before.get("test"):
+    said = [t["text"] for t in before.get("turns") or [] if t.get("speaker") == "caller"]
+    last_words = f"Their last words: “{said[-1][:160]}”" if said else ""
+    if st.transfer_failed and not st.callback and outcome in ("transfer_failed", "interested") \
+            and not st.do_not_call and not before.get("test"):
+        # They were on their way to a colleague and nobody took the call: someone must ring them.
+        st.callback_who, st.callback = "recruiter", "as soon as you can"
+        st.callback_note = " ".join(x for x in (
+            "They were being put through, but nobody took the call.",
+            f"They asked: “{asked}”" if asked else last_words) if x)
+        outcome = "recruiter_callback" if outcome == "transfer_failed" else outcome
+    elif outcome in ("abandoned", "transfer_failed") and asked and not st.do_not_call and not before.get("test"):
         # They asked for a person or a call back and it never happened: a person must ring them,
         # not a retry as if nobody had answered.
         outcome, st.callback_who = "recruiter_callback", "recruiter"
@@ -755,8 +768,6 @@ def finalize_call(cfg: Config, store: Store, call_id: int, session: CallSession,
         st.callback_note = f"They asked: “{asked}”. The call ended before the agent had arranged it."
     summary = (st.summary or st.callback_note if outcome == "recruiter_callback" else st.summary) or (
         f"Callback requested: {st.callback}" if st.callback else "")
-    said = [t["text"] for t in before.get("turns") or [] if t.get("speaker") == "caller"]
-    last_words = f"Their last words: “{said[-1][:160]}”" if said else ""
     if outcome == "abandoned":
         from xplogent.voip.caller_says import closing_words
 

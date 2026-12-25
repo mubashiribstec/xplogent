@@ -149,7 +149,8 @@ async def rig():
     rtp = RtpPeer()
     rtp_port = _free_port()
     await loop.create_datagram_endpoint(lambda: rtp, local_addr=("127.0.0.1", rtp_port))
-    save_user_config({"voip": {"enabled": True, "greeting": "Hello from Acme", "transfer_number": "+15550100000"}})
+    save_user_config({"voip": {"enabled": True, "greeting": "Hello from Acme", "transfer_number": "+15550100000",
+                               "transfer": {"announce": False}}})   # announced: tests/test_handover.py
     service = VoipService()
 
     async def no_knowledge(q):

@@ -150,6 +150,7 @@ def _client():
 class _FakeSession:
     def __init__(self):
         self.said, self.ended, self.stopped = [], False, False
+        self.transfer_pending = False
 
     async def say(self, text):
         self.said.append(text)

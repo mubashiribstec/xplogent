@@ -91,6 +91,21 @@ def promises_transfer(said: str, caller_text: str = "") -> bool:
     return not said.endswith("?") or asks_for_person(caller_text)
 
 
+_INTERESTED = re.compile(
+    r"\b(?:i'?d\s+(?:be|like\s+to)|i'?m|i\s+am|i\s+would\s+be|we'?re|very|definitely|quite|yes,?|yeah,?)\s+"
+    r"(?:\w+\s+)?interested\b|\b(?:sounds?|that'?s)\s+(?:really\s+|very\s+)?(?:good|great|perfect|interesting)\b", re.I)
+
+
+def sounds_interested(turns: list[str]) -> bool:
+    """They said so themselves, and nothing after it took it back."""
+    for text in reversed([_plain(t) for t in turns]):
+        if re.search(r"\b(?:not|never|isn'?t|aren'?t|if)\b[^.!?]*\binterested\b|\bno\s+thanks?\b", text, re.I):
+            return False
+        if _INTERESTED.search(text):
+            return True
+    return False
+
+
 _NOT_INTERESTED = re.compile(
     r"\b(?:i'?m|i\s+am|we'?re|really|no,?|thanks,?|just|sorry,?|definitely)?\s*not\s+(?:really\s+|at\s+all\s+)?"
     r"interested(?!\s+in\b)(?:\s*,?\s*(?:thanks?|thank\s+you|sorry|mate|at\s+all))*\s*(?=$|[.!,;])", re.I)
