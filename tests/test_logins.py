@@ -171,7 +171,7 @@ def test_spelling_a_path_differently_doesnt_get_staff_past_the_limits(client):
     mine = owner(client)
     token = staff(client, mine)
     for path in ("/voip/%73ip/settings", "/voip/sip%2Fsettings", "/voip/sip/settings/", "/%62ackup", "/voip/../users",
-                 "/voip/..%2Fusers", "//users"):
+                 "/voip/..%2Fusers", "http://testserver//users"):
         r = client.get(path, headers=bearer(token)) if "ackup" in path or "users" in path \
             else client.post(path, json={}, headers=bearer(token), follow_redirects=False)
         assert r.status_code in (403, 404, 405), (path, r.status_code)
