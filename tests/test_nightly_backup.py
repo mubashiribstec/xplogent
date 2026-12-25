@@ -98,6 +98,29 @@ def test_a_database_that_is_broken_inside_a_good_archive_is_refused(tmp_path):
     assert not backup.restore_backup(tmp_path / "b.tar.gz")["ok"]
 
 
+def test_a_restore_calls_nobody_and_keeps_later_opt_outs():
+    seed()
+    now = time.time()
+    db = data_dir() / "xplogent.db"
+    with Store(db) as s:
+        s.conn.execute("INSERT INTO campaigns (name, enabled) VALUES ('Leeds nurses', 1)")
+        s.conn.executemany("INSERT INTO scheduled_callbacks (phone, at, status, who) VALUES (?,?,'pending',?)",
+                           [("+447700900001", now - 3600, "ai"), ("+447700900002", now + 86400, "ai"),
+                            ("+447700900003", now - 3600, "recruiter")])
+        s.conn.commit()
+        s.add_dnc("+447700900010", "before the backup")
+    made = backup.run_nightly()["path"]
+    with Store(db) as s:
+        s.add_dnc("+447700900011", "opted out after the backup")
+    assert backup.restore_backup(made)["ok"]
+    with Store(db) as s:
+        assert [tuple(r) for r in s.conn.execute("SELECT enabled FROM campaigns")] == [(0,)]
+        assert "restored" in s.conn.execute("SELECT paused_reason FROM campaigns").fetchone()[0]
+        assert s.due_callbacks(now) == []                          # a person checks the overdue one
+        assert [c["phone"] for c in s.due_callbacks(now + 90_000)] == ["+447700900002"]
+        assert {r[0] for r in s.conn.execute("SELECT phone FROM dnc")} == {"+447700900010", "+447700900011"}
+
+
 def test_a_restore_signs_everyone_out():
     from xplogent.core import accounts
 

@@ -18,7 +18,8 @@ All notable changes to Xplogent. Format follows
 - **The shared access key still works after updating**, and makes the first admin. An admin
   can switch it off for the dashboard; it comes back by itself if no admin is left.
 - **Backups now include** the call playbook, persona files, logo and CRM delivery log, which
-  were left out. A restore checks the file first, saves the current data, and signs everyone out.
+  were left out. A restore checks the file first, saves the current data, switches campaigns off,
+  keeps later opt-outs, and signs everyone out.
 
 ### Fixed
 - **Download backup** answered "unauthorized" on every server with an access key: the link

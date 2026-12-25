@@ -30,7 +30,7 @@ export function BackupsCard({ docker, flash, reload }: { docker: boolean; flash:
   };
   const sure = () => confirm({
     title: "Restore this backup?", danger: true, confirmLabel: "Restore it",
-    body: "Calls, contacts, campaigns, settings and logins go back to how they were then. What's here now is saved first. Everyone has to sign in again, and Xplogent needs a restart afterwards.",
+    body: "Calls, contacts, campaigns, settings and logins go back to how they were then. What's here now is saved first. Campaigns are switched off until you switch them on. Everyone has to sign in again, and Xplogent needs a restart afterwards.",
   });
   const after = (r: { ok: boolean; error?: string }) => { if (r.ok) setRestored(true); else flash(`Restore failed: ${r.error}`); };
 

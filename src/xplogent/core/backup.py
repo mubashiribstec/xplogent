@@ -386,7 +386,11 @@ def restore_backup(path: Path | str) -> dict[str, Any]:
     undone. Only regular files and directories are accepted. Links, devices and anything
     whose path would leave its destination are skipped, so a crafted archive can't
     overwrite files elsewhere (tar-slip via ``..``, absolute paths, symlinks or hardlinks).
-    Everyone is signed out: sign-ins in an old copy may have been ended since.
+
+    An old database must not start calling people by itself, so before it goes live
+    (``_make_safe``): campaigns are switched off, callbacks whose time has passed go to a
+    person, and anyone who opted out since the backup stays opted out. Everyone is signed
+    out: sign-ins in an old copy may have been ended since.
     """
     path = Path(path)
     if not path.exists():
@@ -413,8 +417,6 @@ def restore_backup(path: Path | str) -> dict[str, Any]:
                     skipped.append(m.name)
         # Not before: the archive being restored may be the oldest of these.
         _prune(backups_dir(), _KEEP_BEFORE_RESTORE, "before-restore")
-    if "xplogent.db" in restored:
-        _end_sign_ins(data / "xplogent.db")
     if skipped:
         _log.warning("restore skipped %d unexpected/unsafe member(s): %s", len(skipped), skipped[:10])
     return {"ok": True, "restored_to": str(data), "restored": len(restored), "skipped": skipped,
@@ -435,15 +437,46 @@ def _save_before_restore(data: Path) -> str:
     return dest.name
 
 
-def _end_sign_ins(db: Path) -> None:
+def _opted_out(db: Path) -> list[tuple]:
+    """The do-not-call list as it is now; [] when it can't be read."""
+    if not db.is_file():
+        return []
     with contextlib.suppress(sqlite3.Error):
         conn = sqlite3.connect(str(db), timeout=10)
         try:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='user_sessions'").fetchone():
-                conn.execute("DELETE FROM user_sessions")
-                conn.commit()
+            return conn.execute("SELECT phone, reason, created_at FROM dnc").fetchall()
         finally:
             conn.close()
+    return []
+
+
+def _make_safe(db: Path, opted_out: list[tuple]) -> None:
+    """Change a restored database, still under its temporary name, so that putting it in
+    place calls nobody. Backups from older versions may lack some tables or columns."""
+    conn = sqlite3.connect(str(db), timeout=10)
+    try:
+        def cols(table: str) -> set[str]:
+            return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+        if cols("user_sessions"):
+            conn.execute("DELETE FROM user_sessions")
+        if {"enabled", "paused_reason"} <= cols("campaigns"):
+            conn.execute("UPDATE campaigns SET enabled=0, paused_reason='a backup was restored: check the list, "
+                         "then switch it on' WHERE enabled<>0")
+        callbacks = cols("scheduled_callbacks")
+        if callbacks:
+            # The AI may have made these calls after the backup was taken.
+            change = "who='recruiter'" if "who" in callbacks else "status='cancelled'"
+            conn.execute(f"UPDATE scheduled_callbacks SET {change}, detail='a backup was restored: check whether "
+                         "this call was already made' WHERE status='pending' AND at<=?"
+                         + (" AND COALESCE(who, 'ai')='ai'" if "who" in callbacks else ""), (time.time(),))
+        if cols("dnc"):
+            known = {r[0] for r in conn.execute("SELECT phone FROM dnc")}
+            conn.executemany("INSERT INTO dnc (phone, reason, created_at) VALUES (?,?,?)",
+                             [r for r in opted_out if r[0] not in known])
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _inside(base: Path, target: Path) -> bool:
@@ -474,6 +507,8 @@ def _extract_safe(tar: tarfile.TarFile, member: tarfile.TarInfo, name: str, base
     with src, open(tmp, "wb") as out:
         while chunk := src.read(1 << 20):
             out.write(chunk)
+    if name == "xplogent.db":
+        _make_safe(tmp, _opted_out(target))
     if target.is_symlink():
         target.unlink()
     os.replace(tmp, target)

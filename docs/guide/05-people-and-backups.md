@@ -79,5 +79,10 @@ sudo xplogent-docker restore FILE         # or a file, also from another server
 ```
 
 The file is checked first, so a damaged one changes nothing. What is there now is saved as
-"Before a restore", so a wrong pick can be undone. Everyone signs in again. An old backup
-also brings back the logins of that day, so check People afterwards for anyone who has left.
+"Before a restore", so a wrong pick can be undone. Everyone signs in again.
+
+A restore never starts calling people: campaigns are switched off until you check their
+lists and switch them on, a callback whose time has passed goes to the recruiter list, and
+anyone who opted out after the backup was made stays on the do-not-call list.
+
+An old backup also brings back the logins of that day, so check People afterwards for anyone who has left.
