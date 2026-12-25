@@ -292,16 +292,23 @@ def _save_status(**changes: Any) -> None:
 
 
 def _make_room(folder: Path) -> None:
-    """Refuse to fill the disk: drop the oldest nightly copies (never below three), then
-    give up with a clear reason."""
+    """Refuse to fill the disk: drop the oldest nightly copies (never the last three) if
+    that frees enough, else give up with a clear reason and delete nothing."""
     db = data_dir() / "xplogent.db"
     need = 2 * (db.stat().st_size if db.exists() else 0) + _ROOM_SPARE
     olds = sorted(folder.glob("xplogent-nightly-*.tar.gz"), key=lambda p: (p.stat().st_mtime, p.name))
-    while shutil.disk_usage(folder).free < need:
-        if len(olds) <= _MIN_NIGHTLY:
-            free = shutil.disk_usage(folder).free
-            raise BackupError(f"not enough free disk space ({free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed)")
-        olds.pop(0).unlink(missing_ok=True)
+    free = shutil.disk_usage(folder).free
+    drop: list[Path] = []
+    for old in olds[:-_MIN_NIGHTLY]:
+        if free >= need:
+            break
+        free += old.stat().st_size
+        drop.append(old)
+    if free < need:
+        free = shutil.disk_usage(folder).free
+        raise BackupError(f"not enough free disk space ({free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed)")
+    for old in drop:
+        old.unlink(missing_ok=True)
 
 
 def run_nightly(keep: int = NIGHTLY_DEFAULTS["keep"]) -> dict[str, Any]:

@@ -150,17 +150,22 @@ def test_a_failed_night_deletes_nothing_and_is_reported(monkeypatch):
     assert not list(backup.backups_dir().glob(".*"))               # no half-written file left behind
 
 
-def test_a_full_disk_drops_old_copies_but_never_the_last_three(monkeypatch):
+@pytest.mark.parametrize("short_by, ok, left", [
+    (5, True, [False, False, True, True, True, True]),              # two old ones (3 bytes each) make room
+    (50, False, [True] * 6),                                       # even dropping three wouldn't: keep them all
+])
+def test_a_nearly_full_disk(monkeypatch, short_by, ok, left):
     seed()
     olds = _fake_nightlies(6)
+    need = 2 * (data_dir() / "xplogent.db").stat().st_size + backup._ROOM_SPARE
 
     class Disk:
-        free = 1000
+        free = need - short_by
 
     monkeypatch.setattr(backup.shutil, "disk_usage", lambda _p: Disk)
     res = backup.run_nightly()
-    assert not res["ok"] and "disk space" in res["error"]
-    assert [p.exists() for p in olds] == [False, False, False, True, True, True]
+    assert res["ok"] is ok and (ok or "disk space" in res["error"])
+    assert [p.exists() for p in olds] == left
 
 
 @pytest.mark.parametrize("raw, want", [
