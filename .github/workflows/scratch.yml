@@ -7,9 +7,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -q -f deploy/docker/Dockerfile -t xplogent:new . 
-      - run: bash scratch/upgrade.sh
       - run: |
+          K=$(openssl rand -hex 32); echo $K > /tmp/key
+          docker run -d --name xpl -e XPLOGENT_AUTH_TOKEN=$K -p 8765:8765 xplogent:new
+          for i in $(seq 1 40); do curl -sf localhost:8765/health >/dev/null && break; sleep 1; done
           cd scratch && npm init -y >/dev/null && npm i playwright-core >/dev/null && node shots.js
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: shots, path: scratch/shots, retention-days: 1 }

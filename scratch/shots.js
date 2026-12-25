@@ -5,7 +5,18 @@ const key = fs.readFileSync("/tmp/key", "utf8").trim(), U = "http://127.0.0.1:87
   const errs = [];
   const open = async (o = {}) => { const c = await b.newContext({ viewport: { width: 1280, height: 860 }, ...o }); const p = await c.newPage();
     p.on("pageerror", (e) => errs.push(String(e))); p.setDefaultTimeout(15000); return p; };
-  const shot = async (p, n) => { await p.waitForTimeout(700); await p.screenshot({ path: `shots/${n}.png` }); console.log("shot", n); };
+  // The pictures can't be fetched from here, so each screen is measured and its words printed.
+  const shot = async (p, n) => { await p.waitForTimeout(700); const r = await p.evaluate(() => {
+      const W = innerWidth, bad = []; if (document.documentElement.scrollWidth > W + 1) bad.push("page scrolls sideways");
+      const root = document.querySelector(".modal") || document.querySelector("#main") || document.body, seen = [];
+      for (const el of root.querySelectorAll("button,input,select,td,th,h1,h2,h3,p,label,.badge,.callout,.btn")) {
+        const b = el.getBoundingClientRect(); if (!b.width || !b.height || el.closest(".sr-only,.tabs")) continue; const t = (el.innerText || el.value || el.placeholder || el.tagName).trim().slice(0, 40);
+        if (b.right > W + 1 || b.left < -1) bad.push("off screen: " + t);
+        if (el.scrollWidth > el.clientWidth + 2 && ["BUTTON", "TD", "H1", "H2", "H3", "P"].includes(el.tagName) && el.clientWidth) bad.push("cut: " + t);
+        if (["BUTTON", "INPUT", "SELECT"].includes(el.tagName)) { for (const [o, u] of seen) if (!el.contains(o) && b.left < u.right - 2 && b.right > u.left + 2 && b.top < u.bottom - 2 && b.bottom > u.top + 2) bad.push("overlap: " + t); seen.push([el, b]); }
+      }
+      return { bad, text: root.innerText.replace(/\s*\n\s*/g, " | ").slice(0, 1500), focus: document.activeElement?.tagName + ":" + (document.activeElement?.type || "") }; });
+    console.log("SCREEN", n, r.bad.length ? "PROBLEMS " + JSON.stringify(r.bad) : "fits", "focus", r.focus); if (!n.startsWith("12")) console.log("   ", r.text); };
   const quiet = async (p) => { for (const t of ["Skip", "Skip setup", "Close", "Not now", "Skip tour"]) { const x = p.getByRole("button", { name: t, exact: true }).first(); if (await x.isVisible().catch(() => false)) await x.click().catch(() => {}); } };
   try {
     // An old tab: the shared key itself is stored; it must be swapped for a session.
