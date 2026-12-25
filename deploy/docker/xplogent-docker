@@ -5,8 +5,12 @@
 #   xplogent-docker logs [-f] [service] logs (default: xplogent)
 #   xplogent-docker update              backup, refresh deploy files, pull new image, restart
 #   xplogent-docker backup              consistent backup (incl. keys) into <dir>/backups
-#   xplogent-docker restore FILE        restore a backup (overwrites current data)
-#   xplogent-docker token [--rotate]    show (or replace) the dashboard access token
+#   xplogent-docker backups             list the backups, and how the last nightly one went
+#   xplogent-docker restore FILE        restore a backup (current data is saved first), or
+#                                       restore latest = the newest nightly one
+#   xplogent-docker users ...           people's logins: list | add NAME [--admin] |
+#                                       reset-password NAME | remove NAME | shared-key on|off
+#   xplogent-docker token [--rotate]    show (or replace) the shared access key
 #   xplogent-docker config              edit settings (.env), then apply them
 #   xplogent-docker restart | stop | start
 #   xplogent-docker https DOMAIN [--force]   switch to HTTPS (Let's Encrypt; needs ports 80/443)
@@ -49,6 +53,7 @@ fi
 ENV_FILE="$COMPOSE_DIR/.env"
 BACKUP_DIR="$DIR/backups"
 [ -f "$ENV_FILE" ] || die "$ENV_FILE is missing; run get.sh (or copy .env.example)"
+START_DIR="$PWD"           # relative file names are meant from where the user stands
 cd "$COMPOSE_DIR"
 
 set_env() {
@@ -515,15 +520,40 @@ update_helper() {
 }
 
 cmd_restore() {
-  local file="${1:-}"
-  [ -f "$file" ] || die "usage: xplogent-docker restore <backup.tar.gz>"
+  local file="${1:-}" f
+  [ -n "$file" ] || die "usage: xplogent-docker restore <backup.tar.gz> | latest   (see: xplogent-docker backups)"
   running || die "Xplogent must be running to restore (xplogent-docker start)"
-  say "Restoring $file (current data is overwritten)…"
-  dc exec -T xplogent sh -c 'cat > /tmp/restore.tar.gz' <"$file"
-  dc exec -T xplogent xplogent restore /tmp/restore.tar.gz
-  dc exec -T xplogent rm -f /tmp/restore.tar.gz || true
+  for f in "$file" "$START_DIR/$file" "$BACKUP_DIR/$file"; do
+    [ -f "$f" ] && { file="$f"; break; }
+  done
+  if [ -f "$file" ]; then
+    say "Restoring $file (current data is saved first, then replaced)…"
+    dc exec -T xplogent sh -c 'umask 077; cat > /tmp/restore.tar.gz' <"$file"
+    if ! dc exec -T xplogent xplogent restore /tmp/restore.tar.gz; then
+      dc exec -T xplogent rm -f /tmp/restore.tar.gz || true
+      die "nothing was restored"
+    fi
+    dc exec -T xplogent rm -f /tmp/restore.tar.gz || true
+  else
+    case "$file" in
+      latest|xplogent-nightly-*|xplogent-backup-*|xplogent-before-restore-*) ;;
+      *) die "no such backup: $file (see: xplogent-docker backups)" ;;
+    esac
+    say "Restoring $file from Xplogent's own backups (current data is saved first, then replaced)…"
+    dc exec -T xplogent xplogent restore "$file" || die "nothing was restored"
+  fi
   dc restart xplogent
   wait_healthy
+}
+
+cmd_backups() {
+  if running; then
+    dc exec -T xplogent xplogent backups
+  else
+    warn "Xplogent is not running: its own backups can't be listed (xplogent-docker start)"
+  fi
+  say "Made by 'xplogent-docker backup' and before each update, in $BACKUP_DIR:"
+  find "$BACKUP_DIR" -maxdepth 1 -name 'xplogent-*.tar.gz' -printf '%f  %s bytes\n' 2>/dev/null | sort -r
 }
 
 cmd="${1:-help}"; [ $# -gt 0 ] && shift
@@ -557,7 +587,11 @@ case "$cmd" in
     dc logs --tail 200 ${follow:+"$follow"} "$svc" ;;
   update) cmd_update ;;
   backup) cmd_backup ;;
+  backups) cmd_backups ;;
   restore) cmd_restore "$@" ;;
+  users)
+    running || die "Xplogent is not running (xplogent-docker start)"
+    dc exec -T xplogent xplogent users "$@" ;;
   token)
     if [ "${1:-}" = "--rotate" ]; then
       set_env "$ENV_FILE" XPLOGENT_AUTH_TOKEN "$(gen_token)"
@@ -659,6 +693,6 @@ case "$cmd" in
     fi
     rm -f /usr/local/bin/xplogent-docker 2>/dev/null || true ;;
   url) url ;;
-  help|-h|--help) sed -n '2,28p' "$0" ;;
+  help|-h|--help) sed -n '2,33p' "$0" ;;
   *) die "unknown command: $cmd (xplogent-docker help)" ;;
 esac

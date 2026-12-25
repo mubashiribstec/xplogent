@@ -28,7 +28,7 @@ def create_app():
     from fastapi.responses import JSONResponse
 
     from xplogent.interfaces.api.routes import ALL_ROUTERS
-    from xplogent.interfaces.api.security import configured_origins, token_matches
+    from xplogent.interfaces.api.security import configured_origins
 
     @asynccontextmanager
     async def lifespan(app: "FastAPI"):
@@ -56,6 +56,8 @@ def create_app():
         dialler_task = asyncio.create_task(get_service().dialler.loop())     # campaigns
         from xplogent.voip.crm import outbox_loop
         outbox_task = asyncio.create_task(outbox_loop())     # CRM summaries not delivered yet
+        from xplogent.core import nightly
+        nightly_task = asyncio.create_task(nightly.loop())   # the automatic backup
         try:
             yield
         finally:
@@ -63,6 +65,7 @@ def create_app():
             callbacks_task.cancel()
             dialler_task.cancel()
             outbox_task.cancel()
+            nightly_task.cancel()
             if sip_task is not None:
                 sip_task.cancel()
             if ext_task is not None:
@@ -84,17 +87,22 @@ def create_app():
 
     @app.middleware("http")
     async def _auth_mw(request, call_next):
-        token = deps.auth_token()
         path = request.url.path
         # Carrier/webhook callbacks come from servers (no browser Origin) and authenticate
         # with their own path secret, so they skip the browser checks too.
         if not path.startswith(deps.WEBHOOK_PREFIXES) and path not in deps.CRM_SIGNED_PATHS:
-            problem = deps.browser_check(request.headers, path, token)
+            problem = deps.browser_check(request.headers, path, "on" if deps.auth_required() else "")
             if problem:
                 return JSONResponse({"error": problem}, status_code=403)
-        if token and not deps.is_public(path, request.method):
-            if not token_matches(deps.request_token(request), token):
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deps.set_current(None)
+        if not deps.is_public(path, request.method):
+            access = deps.check_access(deps.request_token(request), deps.client_ip(request))
+            access = deps.allowed(access, request.method, path)
+            if access.identity is None:
+                headers = {"Retry-After": str(access.retry_after)} if access.retry_after else None
+                return JSONResponse({"error": access.error, **({"code": access.code} if access.code else {})},
+                                    status_code=access.status, headers=headers)
+            deps.set_current(access.identity)
         return await call_next(request)
 
     for router in ALL_ROUTERS:

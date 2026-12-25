@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CornerDownLeft, Search } from "lucide-react";
-import { TABS } from "./Nav";
+import { tabsFor } from "./Nav";
 
 interface Cmd { id: string; label: string; hint?: string; run: () => void; }
 
@@ -15,22 +15,26 @@ const SECTIONS: { path: string; label: string; hint: string }[] = [
   { path: "calls/crm", label: "Calls: CRM", hint: "Call agent connection" },
   { path: "settings/models", label: "Settings: models", hint: "Model, Ollama servers, backup model" },
   { path: "settings/keys", label: "Settings: API keys", hint: "Provider keys" },
-  { path: "settings/appearance", label: "Settings: appearance", hint: "Theme, branding, backup" },
+  { path: "settings/appearance", label: "Settings: appearance", hint: "Theme, branding" },
+  { path: "settings/people", label: "Settings: people", hint: "Logins, passwords, the shared key" },
+  { path: "settings/backups", label: "Settings: backups", hint: "Nightly backup, download, restore" },
 ];
 
-export function CommandPalette({ open, onClose, onGo, onNewChat, onTour }: {
-  open: boolean; onClose: () => void; onGo: (path: string) => void; onNewChat: () => void; onTour?: () => void;
+const STAFF_SECTIONS = ["calls/overview", "calls/test", "cdr"];
+
+export function CommandPalette({ open, onClose, onGo, onNewChat, onTour, staff = false }: {
+  open: boolean; onClose: () => void; onGo: (path: string) => void; onNewChat: () => void; onTour?: () => void; staff?: boolean;
 }) {
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const list = useRef<HTMLUListElement>(null);
 
   const cmds: Cmd[] = useMemo(() => [
-    ...TABS.map((t) => ({ id: t.id, label: t.label, hint: t.group, run: () => onGo(t.id) })),
-    ...SECTIONS.map((s) => ({ id: s.path, label: s.label, hint: s.hint, run: () => onGo(s.path) })),
-    { id: "new", label: "New chat", hint: "Assistant", run: onNewChat },
+    ...tabsFor(staff).map((t) => ({ id: t.id, label: t.label, hint: t.group, run: () => onGo(t.id) })),
+    ...SECTIONS.filter((s) => !staff || STAFF_SECTIONS.includes(s.path)).map((s) => ({ id: s.path, label: s.label, hint: s.hint, run: () => onGo(s.path) })),
+    ...(staff ? [] : [{ id: "new", label: "New chat", hint: "Assistant", run: onNewChat }]),
     ...(onTour ? [{ id: "tour", label: "Start the product tour", hint: "Help", run: onTour }] : []),
-  ], [onGo, onNewChat, onTour]);
+  ], [onGo, onNewChat, onTour, staff]);
 
   const needle = q.trim().toLowerCase();
   const filtered = cmds.filter((c) => !needle || `${c.label} ${c.hint ?? ""}`.toLowerCase().includes(needle));

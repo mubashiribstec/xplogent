@@ -9,9 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
+from xplogent.core import accounts
+from xplogent.core.accounts import Identity
 from xplogent.core.config import load_config
+from xplogent.interfaces.api import permissions, throttle
 from xplogent.interfaces.api.security import (
     configured_hosts,
     configured_origins,
@@ -39,11 +45,12 @@ def spawn(coro: Any) -> asyncio.Task:
     return task
 
 
-# ── access token + browser checks ─────────────────────────────────────────────
-# When ``server.auth_token`` is set (auto-enabled when binding to a non-local host or
-# behind a proxy), every API call must present it via ``Authorization: Bearer``, a
-# ``xpl_token`` cookie, or a ``?token=`` query param. The dashboard shell and health
-# check stay public so the browser can load and prompt for the token.
+# ── who is asking + browser checks ────────────────────────────────────────────
+# A request proves who it is from with a token in ``Authorization: Bearer``, a
+# ``xpl_token`` cookie, or a ``?token=`` query param. The token is either a session (what
+# the dashboard holds after a sign-in, see core/accounts.py) or the shared access key,
+# ``server.auth_token`` (auto-enabled when binding to a non-local host or behind a proxy).
+# The dashboard shell, the sign-in itself and the health check stay public.
 _STATIC_EXT = (".js", ".css", ".svg", ".png", ".ico", ".woff", ".woff2", ".map", ".webmanifest")
 # Server-to-server callbacks: no browser Origin, authenticated by the secret in the path.
 WEBHOOK_PREFIXES = ("/telephony/webhook/",)
@@ -84,7 +91,9 @@ def auth_token() -> str:
 
 
 def is_public(path: str, method: str) -> bool:
-    if path in ("/health", "/auth/check"):
+    if path in ("/health", "/auth/check", "/auth/methods"):
+        return True
+    if method == "POST" and path == "/auth/login":
         return True
     if method == "GET" and path in ("/branding", "/branding/logo"):    # shown on the login page
         return True
@@ -120,22 +129,150 @@ def browser_check(headers: Any, path: str, token: str) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class Access:
+    """The answer for one request: who it is from, or why it is refused."""
+
+    identity: Identity | None = None
+    status: int = 200                 # 401 sign in, 403 not allowed, 429 too many wrong keys
+    error: str = ""
+    retry_after: int = 0
+    code: str = ""
+
+
+OPEN = Identity(kind="open")
+KEY = Identity(kind="key")
+# Who the current request is from, for the audit log.
+_current: ContextVar[Identity | None] = ContextVar("xplogent_identity", default=None)
+
+
+def client_ip(conn: Any) -> str:
+    return conn.client.host if conn.client else ""
+
+
+def auth_required() -> bool:
+    return bool(auth_token()) or _logins_on()
+
+
+def _damaged(exc: sqlite3.DatabaseError) -> bool:
+    """The database file itself is broken (not just busy): the owner must still be able to
+    get in with the shared key and restore a backup."""
+    return not isinstance(exc, sqlite3.OperationalError)
+
+
+def _logins_on() -> bool:
+    try:
+        return accounts.has_admin()
+    except sqlite3.DatabaseError as exc:
+        if _damaged(exc):
+            return True                 # can't tell: ask for a sign-in rather than open up
+        raise
+
+
+def key_opens() -> bool:
+    try:
+        return accounts.shared_key_on()
+    except sqlite3.DatabaseError as exc:
+        if _damaged(exc):
+            return True
+        raise
+
+
+def _session(token: str, key: str) -> Identity | None:
+    try:
+        return accounts.identify(token, key)
+    except sqlite3.DatabaseError as exc:
+        if _damaged(exc):
+            return None
+        raise
+
+
+def check_access(provided: str, ip: str, *, allow_open: bool = True) -> Access:
+    """Who a token belongs to. Wrong shared keys are counted per address; sessions aren't
+    (they can't be guessed, and an ended one is sent again by every open tab)."""
+    key = auth_token()
+    if provided.startswith(accounts.SESSION_PREFIX):
+        who = _session(provided, key)
+        if who is not None:
+            return Access(who)
+    elif provided and key:
+        right = token_matches(provided, key)
+        wait = throttle.key_wait(ip)
+        if wait and not (right and len(key) >= throttle.STRONG_KEY):
+            return _too_many(wait)
+        if right:
+            if key_opens():
+                return Access(KEY)
+            return Access(status=401, code="key_off",
+                          error="the shared key is switched off here: sign in with your own login")
+        throttle.wrong_key(provided, ip)
+    if allow_open and not key and not _logins_on():
+        return Access(OPEN)
+    return Access(status=401, error="unauthorized")
+
+
+def _too_many(wait: int) -> Access:
+    return Access(status=429, retry_after=wait, code="too_many",
+                  error=f"too many wrong tries: wait {throttle.minutes(wait)}")
+
+
+def allowed(access: Access, method: str, path: str) -> Access:
+    """Narrow an accepted request to what this person may do."""
+    who = access.identity
+    if who is None:
+        return access
+    if who.must_change and not path.startswith("/auth/"):
+        return Access(status=403, code="change_password", error="choose your own password first")
+    if not who.is_admin and not permissions.staff_may(method, path):
+        return Access(status=403, code="admin_only", error="only an admin can do this")
+    return access
+
+
+def set_current(who: Identity | None) -> None:
+    _current.set(who)
+
+
+def current() -> Identity:
+    """Who the request being handled is from."""
+    return _current.get() or OPEN
+
+
 def ws_authorized(websocket: Any) -> bool:
-    """Same rules as HTTP: right Origin/Host, plus the token when one is set."""
-    token = auth_token()
-    if browser_check(websocket.headers, websocket.url.path, token):
+    """Same rules as HTTP: right Origin/Host, plus a sign-in when one is needed."""
+    path = websocket.url.path
+    if browser_check(websocket.headers, path, "on" if auth_required() else ""):
         return False
-    if not token:
-        return True
-    provided = (websocket.query_params.get("token", "")
-                or websocket.cookies.get("xpl_token", ""))
-    return token_matches(provided, token)
+    who = _ws_identity(websocket)
+    if who is None or who.must_change or not (who.is_admin or permissions.staff_may_open(path)):
+        return False
+    set_current(who)
+    return True
+
+
+def _ws_identity(websocket: Any) -> Identity | None:
+    provided = websocket.query_params.get("token", "") or websocket.cookies.get("xpl_token", "")
+    return check_access(provided, client_ip(websocket)).identity
+
+
+def ws_still_allowed(websocket: Any) -> bool:
+    """Asked again for every message on a long-lived socket: a person switched off (or a
+    key rotated) while their chat is open can't go on using it."""
+    who = _ws_identity(websocket)
+    return who is not None and (who.is_admin or permissions.staff_may_open(websocket.url.path))
+
+
+def cli_token() -> str:
+    """The token a command run on this server uses against its own API."""
+    key = auth_token()
+    if key and key_opens():
+        return key
+    return accounts.cli_session() if _logins_on() else ""
 
 
 def audit_event(action: str, target: str = "", risk: str = "",
-                allowed: bool | None = None, detail: str = "") -> None:
+                allowed: bool | None = None, detail: str = "", actor: str = "") -> None:
     try:
         with Store(load_config().db_path) as store:
-            store.add_audit("dashboard", action, target, risk, allowed, detail)
+            store.add_audit(actor or current().actor, action, target, risk, allowed, detail)
     except Exception:  # noqa: BLE001 - auditing must never break a request
         pass

@@ -24,6 +24,9 @@ router = APIRouter()
 @router.get("/config/full")
 async def config_full() -> dict:
     cfg = load_config()
+    voip = cfg.voip
+    if not deps.current().is_admin:          # staff read the settings, not the carrier's secret
+        voip = {k: v for k, v in voip.items() if k != "webhook_secret"}
     return {
         "model": cfg.model,
         "reflection_model": cfg.reflection_model,
@@ -38,7 +41,7 @@ async def config_full() -> dict:
         "providers": available_providers(),
         "secrets": secret_status(),
         # Read back by the Calls view and the Ollama card (they used to show blank fields).
-        "voip": cfg.voip,
+        "voip": voip,
         "ollama": {"host": str((cfg.raw.get("ollama") or {}).get("host") or "")},
         "ui": dict(cfg.raw.get("ui") or {}),
     }

@@ -1,19 +1,21 @@
 import { useEffect, useState } from "react";
-import { Activity, Brain, Cpu, KeyRound, Monitor, Moon, Palette, Plus, Settings as SettingsIcon, ShieldCheck, Sun, Trash2 } from "lucide-react";
+import { Activity, Brain, Cpu, DatabaseBackup, KeyRound, Monitor, Moon, Palette, Plus, Settings as SettingsIcon, ShieldCheck, Sun, Trash2, Users } from "lucide-react";
 import { FREE_MODELS } from "./lib/models";
 import { useToast } from "./components/Toast";
 import { useSubRoute } from "./lib/router";
 import { type ThemeMode, useTheme } from "./lib/theme";
 import { Badge, Button, Callout, Card, PageHeader, ResultLine, SecretField, Segmented, SelectField, Tabs, TextField } from "./ui";
 import { useConfirm } from "./ui/confirm";
+import { BackupsCard } from "./views/BackupsCard";
 import { BrandingCard } from "./views/BrandingCard";
+import { PeopleCard } from "./views/PeopleCard";
 import { CardBoundary } from "./components/CardBoundary";
 import { ModelTestButton } from "./components/ModelTest";
 import {
-  addFact, deleteFact, forgetLearnedFacts, deleteSkill, exportKnowledge, getFacts, getFullConfig,
-  getProviderModels, getRoles, getSkills, getStatus, getTools, importKnowledge, patchConfig, putRole,
-  putSecrets, restoreBackup, saveOllama, StatusInfo, testOllama, listOllamaServers, saveOllamaServer,
-  deleteOllamaServer, type OllamaServer, StatusError,
+  addFact, deleteFact, forgetLearnedFacts, deleteSkill, getFacts, getFullConfig,
+  getProviderModels, getRoles, getSkills, getStatus, getTools, getMe, patchConfig, putRole,
+  putSecrets, saveOllama, StatusInfo, testOllama, listOllamaServers, saveOllamaServer,
+  deleteOllamaServer, type MeInfo, type OllamaServer, StatusError,
   BackupStatus, getBackupModel, saveBackupModel, testBackupModel,
 } from "./api";
 import { visibleInterval } from "./views/calls/shared";
@@ -34,7 +36,7 @@ const KEY_TEST_MODEL: Record<string, (cfg: Record<string, any>) => string> = {
 // Tool groups that drive a real screen/mouse: unusable on a server without a display.
 const DISPLAY_GROUPS = ["gui"];
 
-const SECTIONS = ["models", "keys", "appearance", "safety", "memory", "status"] as const;
+const SECTIONS = ["models", "keys", "people", "backups", "appearance", "safety", "memory", "status"] as const;
 type Section = typeof SECTIONS[number];
 const SPEECH_KEYS = ["DEEPGRAM_API_KEY", "CARTESIA_API_KEY", "ELEVENLABS_API_KEY"];
 
@@ -46,6 +48,7 @@ export function Settings() {
   const [skills, setSkills] = useState<{ name: string; uses: number; description: string }[]>([]);
   const [caps, setCaps] = useState<StatusInfo["capabilities"]>();
   const [section, setSection] = useSubRoute<Section>("settings", SECTIONS, "models");
+  const [me, setMe] = useState<MeInfo | null>(null);
   const toast = useToast();
   const confirm = useConfirm();
 
@@ -56,7 +59,7 @@ export function Settings() {
     setFacts((await getFacts()).facts);
     setSkills((await getSkills()).skills);
   };
-  useEffect(() => { reload(); getStatus().then((s) => setCaps(s.capabilities)).catch(() => {}); }, []);
+  useEffect(() => { reload(); getMe().then(setMe).catch(() => {}); getStatus().then((s) => setCaps(s.capabilities)).catch(() => {}); }, []);
 
   const flash = (m: string) => toast(m, /fail|couldn|could not|error/i.test(m) ? "error" : "success");
   const save = async (updates: Record<string, any>) => {
@@ -67,7 +70,9 @@ export function Settings() {
   const tabs = [
     { id: "models" as Section, label: "Models", icon: Cpu },
     { id: "keys" as Section, label: "API keys", icon: KeyRound },
-    { id: "appearance" as Section, label: "Appearance & backup", icon: Palette },
+    { id: "people" as Section, label: "People", icon: Users },
+    { id: "backups" as Section, label: "Backups", icon: DatabaseBackup },
+    { id: "appearance" as Section, label: "Appearance", icon: Palette },
     { id: "safety" as Section, label: "Safety & tools", icon: ShieldCheck },
     { id: "memory" as Section, label: "Memory & skills", icon: Brain },
     { id: "status" as Section, label: "Status", icon: Activity },
@@ -105,8 +110,8 @@ export function Settings() {
         </>}
 
         {section === "keys" && <>
-          <Callout tone="warn">Keys are stored on the server and never shown again. Anyone with the dashboard's access token can use
-            them: keep the token private{caps?.docker ? " (rotate it with: xplogent-docker token --rotate)." : " and the server bound to 127.0.0.1."}</Callout>
+          <Callout tone="warn">Keys are stored on the server and never shown again. Anyone who can sign in as an admin, or has the shared key,
+            can use them{caps?.docker ? " (change the shared key with: xplogent-docker token --rotate)." : "."}</Callout>
           <Card title="Model providers">
             <div className="form-grid">
               {SECRET_KEYS.map((k) => (
@@ -128,10 +133,12 @@ export function Settings() {
           </Card>
         </>}
 
+        {section === "people" && me && <CardBoundary name="People"><PeopleCard me={me} flash={flash} /></CardBoundary>}
+        {section === "backups" && <CardBoundary name="Backups"><BackupsCard docker={!!caps?.docker} flash={flash} reload={reload} /></CardBoundary>}
+
         {section === "appearance" && <>
           <Appearance />
           <CardBoundary name="Branding"><BrandingCard toast={toast} /></CardBoundary>
-          <CardBoundary name="Backup"><BackupCard flash={flash} reload={reload} /></CardBoundary>
         </>}
 
         {section === "safety" && <>
@@ -488,48 +495,6 @@ function Appearance() {
       <Segmented<ThemeMode> label="Theme" value={mode} onChange={setMode}
         options={[{ value: "auto", label: "Device", icon: Monitor }, { value: "light", label: "Light", icon: Sun }, { value: "dark", label: "Dark", icon: Moon }]} />
     </Card>
-  );
-}
-
-function BackupCard({ flash, reload }: { flash: (m: string) => void; reload: () => void }) {
-  const [msg, setMsg] = useState("");
-  const doExport = async () => {
-    const data = await exportKnowledge();
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "xplogent-knowledge.json";
-    a.click();
-  };
-  const doImport = async (file: File) => {
-    const data = JSON.parse(await file.text());
-    const res = await importKnowledge(data);
-    setMsg(`+${res.facts_added} facts, +${res.skills_added} skills`
-           + (res.warnings?.length ? ` · ⚠ ${res.warnings[0]}` : ""));
-    reload();
-  };
-  const doRestore = async (file: File) => {
-    const res = await restoreBackup(await file.arrayBuffer());
-    flash(res.ok ? "restored — restart to apply" : "restore failed");
-  };
-  return (
-    <div className="card">
-      <h3>Backup &amp; knowledge</h3>
-      <p className="dim small">The full backup downloads the database, skills and settings as a .tar.gz.</p>
-      <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-        <a className="btn primary" href="/backup">Download backup</a>
-        <button onClick={doExport}>Export skills + memory</button>
-        <label className="filebtn">Import knowledge
-          <input type="file" accept="application/json" style={{ display: "none" }}
-                 onChange={(e) => e.target.files?.[0] && doImport(e.target.files[0])} />
-        </label>
-        <label className="filebtn">Restore backup
-          <input type="file" accept=".gz,.tar.gz,application/gzip" style={{ display: "none" }}
-                 onChange={(e) => e.target.files?.[0] && doRestore(e.target.files[0])} />
-        </label>
-      </div>
-      {msg && <p className="ok">{msg}</p>}
-    </div>
   );
 }
 

@@ -298,6 +298,26 @@ CREATE TABLE IF NOT EXISTS campaign_uploads (
     invalid INTEGER DEFAULT 0,
     created_at REAL
 );
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    name TEXT DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'staff',
+    password_hash TEXT NOT NULL,
+    must_change INTEGER DEFAULT 0,
+    active INTEGER DEFAULT 1,
+    created_at REAL,
+    last_login_at REAL
+);
+CREATE TABLE IF NOT EXISTS user_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER,
+    kind TEXT NOT NULL,
+    key_print TEXT DEFAULT '',
+    created_at REAL,
+    last_seen REAL,
+    expires_at REAL
+);
 """
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import tarfile
 
 import pytest
@@ -133,10 +134,15 @@ def test_restore_does_not_write_through_existing_symlink(tmp_path, monkeypatch):
     db = data_dir() / "xplogent.db"
     db.symlink_to(victim)                                         # planted earlier
     archive = tmp_path / "b.tar.gz"
-    archive.write_bytes(_tar([_file("xplogent.db", b"new-db")]))
-    backup.restore_backup(archive)
+    new = tmp_path / "new.db"
+    conn = sqlite3.connect(new)
+    conn.execute("CREATE TABLE marker (x)")
+    conn.commit()
+    conn.close()
+    archive.write_bytes(_tar([_file("xplogent.db", new.read_bytes())]))
+    assert backup.restore_backup(archive)["ok"]
     assert victim.read_text() == "original"
-    assert not db.is_symlink() and db.read_bytes() == b"new-db"
+    assert not db.is_symlink() and db.read_bytes() == new.read_bytes()
 
 
 def test_backup_with_secrets_round_trips_api_keys(tmp_path, monkeypatch):

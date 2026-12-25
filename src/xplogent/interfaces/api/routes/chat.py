@@ -103,6 +103,9 @@ async def ws(websocket: WebSocket) -> None:
     try:
         while True:
             msg = await websocket.receive_json()
+            if not deps.ws_still_allowed(websocket):
+                await websocket.close(code=1008)
+                break
             kind = msg.get("type")
             if kind == "steer" or (kind == "task" and running["on"]):
                 # Mid-run suggestion: fold it into the active run instead of

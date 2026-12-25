@@ -21,9 +21,13 @@ import { visibleInterval } from "./calls/shared";
 const SUBS = ["overview", "test", "setup", "speech", "lines", "crm"] as const;
 type Sub = typeof SUBS[number];
 
-export function Calls() {
+/** Settings tabs a staff login has no use for: only an admin can save there. */
+const ADMIN_SUBS: Sub[] = ["setup", "speech", "lines", "crm"];
+
+export function Calls({ staff = false }: { staff?: boolean }) {
   const toast = useToast();
-  const [sub, setSub] = useSubRoute<Sub>("calls", SUBS, "overview");
+  const [picked, setSub] = useSubRoute<Sub>("calls", SUBS, "overview");
+  const sub: Sub = staff && ADMIN_SUBS.includes(picked) ? "overview" : picked;
   const [status, setStatus] = useState<VoipStatus | null>(null);
   const [calls, setCalls] = useState<CallRow[]>([]);
   const [open, setOpen] = useState<number | null>(null);
@@ -75,7 +79,7 @@ export function Calls() {
     { id: "speech" as Sub, label: "Speech", icon: AudioLines },
     { id: "lines" as Sub, label: "Phone lines", icon: Router },
     { id: "crm" as Sub, label: "CRM", icon: Link2 },
-  ];
+  ].filter((t) => !staff || !ADMIN_SUBS.includes(t.id));
 
   return (
     <div className="pane">

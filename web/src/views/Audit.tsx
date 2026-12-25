@@ -30,6 +30,10 @@ export function Audit() {
               <option value="tool">tool</option>
               <option value="config_change">config change</option>
               <option value="secret_change">secret change</option>
+              <option value="login">sign-in</option>
+              <option value="login_failed">failed sign-in</option>
+              <option value="user_add">person added</option>
+              <option value="backup_restore">backup restored</option>
             </select>
             <select value={risk} onChange={(e) => setRisk(e.target.value)}>
               {RISKS.map((r) => <option key={r} value={r}>{r || "all risk"}</option>)}

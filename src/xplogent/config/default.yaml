@@ -45,8 +45,17 @@ memory:
 
 # Dashboard/API security. Leave auth_token empty for an open localhost server;
 # `xplogent token` sets one, and it's auto-generated when binding to 0.0.0.0.
+# This is the shared key; people's own logins are made in Settings → People.
 server:
   auth_token: ""
+
+# The automatic nightly backup, kept in <home>/backups (Docker: the data volume). It has
+# the database, skills, settings, the call playbook and the encrypted API keys; not call
+# recordings or uploaded training files. Settings → Backups shows, makes and restores them.
+backup:
+  enabled: true
+  at: "02:30"              # in voip.calling_hours.timezone (UK time by default)
+  keep: 14                 # nights kept (3 to 90); the oldest goes only after a new good one
 
 # Cost guardrails. Caps are in USD; 0 disables a cap. When a cap is hit, on_exceed
 # is one of: "warn" (notify, keep going), "downgrade" (switch to downgrade_model),

@@ -27,9 +27,9 @@ def _base(url: str | None) -> str:
 
 
 def api(method: str, path: str, url: str | None = None, body: dict[str, Any] | None = None) -> Any:
-    from xplogent.interfaces.api.deps import auth_token
+    from xplogent.interfaces.api.deps import cli_token
 
-    token = auth_token()
+    token = cli_token()
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         with httpx.Client(timeout=30.0, trust_env=False) as client:
@@ -127,10 +127,10 @@ def debug_cmd(call_id: int = typer.Argument(..., help="Call number (from `xploge
     """One call's diagnostics: timeline, per-stage timings, SIP ladder, RTP or Telnyx events."""
     import json
 
-    from xplogent.interfaces.api.deps import auth_token
+    from xplogent.interfaces.api.deps import cli_token
     from xplogent.voip.debug import summary_lines
 
-    token = auth_token()
+    token = cli_token()
     try:
         with httpx.Client(timeout=30.0, trust_env=False) as client:
             resp = client.get(f"{_base(url)}/voip/calls/{call_id}/debug/bundle",

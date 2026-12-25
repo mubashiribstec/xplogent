@@ -1,6 +1,7 @@
 """API routers, one module per dashboard area."""
 
 from xplogent.interfaces.api.routes import (
+    auth,
     branding,
     chat,
     knowledge,
@@ -12,7 +13,7 @@ from xplogent.interfaces.api.routes import (
 )
 
 ALL_ROUTERS = [
-    system.router, sessions.router, chat.router, voip.router,
+    system.router, auth.router, sessions.router, chat.router, voip.router,
     settings.router, memory.router,
     knowledge.router, branding.router,
 ]

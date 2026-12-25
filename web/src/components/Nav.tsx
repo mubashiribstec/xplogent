@@ -21,7 +21,9 @@ export const TABS: TabInfo[] = [
   { id: "audit", label: "Audit", icon: ShieldAlert, group: "Admin" },
   { id: "guide", label: "Guide", icon: BookOpen, group: "Admin" },
 ];
-export const GROUPS = Array.from(new Set(TABS.map((t) => t.group)));
+/** What a staff login can open (the server enforces it; see permissions.py). */
+const STAFF_TABS: Tab[] = ["calls", "cdr", "campaigns", "contacts", "training", "knowledge", "guide"];
+export const tabsFor = (staff: boolean) => (staff ? TABS.filter((t) => STAFF_TABS.includes(t.id)) : TABS);
 export const tabInfo = (t: Tab) => TABS.find((x) => x.id === t)!;
 export const isTab = (s: string | undefined): s is Tab => TABS.some((t) => t.id === s);
 
@@ -34,10 +36,12 @@ export function BrandMark({ brand }: { brand: Branding | null }) {
 }
 
 /** The labelled, grouped side navigation (desktop / laptop; icons only when collapsed or on tablets). */
-export function SideNav({ tab, onSelect, brand, collapsed, onToggleCollapse, inDrawer, liveCalls }: {
+export function SideNav({ tab, onSelect, brand, collapsed, onToggleCollapse, inDrawer, liveCalls, staff = false }: {
   tab: Tab; onSelect: (t: Tab) => void; brand: Branding | null; collapsed?: boolean;
-  onToggleCollapse?: () => void; inDrawer?: boolean; liveCalls?: number;
+  onToggleCollapse?: () => void; inDrawer?: boolean; liveCalls?: number; staff?: boolean;
 }) {
+  const tabs = tabsFor(staff);
+  const groups = Array.from(new Set(tabs.map((t) => t.group)));
   return (
     <nav className={`sidenav ${collapsed ? "collapsed" : ""} ${inDrawer ? "in-drawer" : ""}`} aria-label="Main">
       <div className="sidenav-head">
@@ -45,10 +49,10 @@ export function SideNav({ tab, onSelect, brand, collapsed, onToggleCollapse, inD
         {!collapsed && <span className="brand-name">{brand?.company || "Xplogent"}</span>}
       </div>
       <div className="nav-scroll">
-        {GROUPS.map((g) => (
+        {groups.map((g) => (
           <div className="nav-group" key={g} role="group" aria-label={g}>
             <div className="nav-group-label" aria-hidden>{g}</div>
-            {TABS.filter((t) => t.group === g).map(({ id, label, icon: Icon }) => (
+            {tabs.filter((t) => t.group === g).map(({ id, label, icon: Icon }) => (
               <button key={id} type="button" className="nav-item" aria-current={tab === id ? "page" : undefined}
                 title={collapsed ? label : undefined} aria-label={collapsed ? label : undefined} onClick={() => onSelect(id)}>
                 <Icon size={18} aria-hidden />
@@ -75,10 +79,11 @@ export function SideNav({ tab, onSelect, brand, collapsed, onToggleCollapse, inD
 const BOTTOM: Tab[] = ["calls", "campaigns", "contacts", "chat"];
 
 /** Phones: the four main pages, plus "More" (the full menu). */
-export function BottomNav({ tab, onSelect, onMore }: { tab: Tab; onSelect: (t: Tab) => void; onMore: () => void }) {
+export function BottomNav({ tab, onSelect, onMore, staff = false }: { tab: Tab; onSelect: (t: Tab) => void; onMore: () => void; staff?: boolean }) {
+  const main = staff ? BOTTOM.map((t) => (t === "chat" ? "cdr" as Tab : t)) : BOTTOM;
   return (
     <nav className="bottomnav" aria-label="Main pages">
-      {BOTTOM.map((id) => {
+      {main.map((id) => {
         const { label, icon: Icon } = tabInfo(id);
         return (
           <button key={id} type="button" aria-current={tab === id ? "page" : undefined} onClick={() => onSelect(id)}>
@@ -86,7 +91,7 @@ export function BottomNav({ tab, onSelect, onMore }: { tab: Tab; onSelect: (t: T
           </button>
         );
       })}
-      <button type="button" onClick={onMore} aria-current={BOTTOM.includes(tab) ? undefined : "page"}>
+      <button type="button" onClick={onMore} aria-current={main.includes(tab) ? undefined : "page"}>
         <MoreHorizontal size={20} aria-hidden /><span>More</span>
       </button>
     </nav>

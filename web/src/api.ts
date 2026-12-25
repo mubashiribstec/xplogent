@@ -1,6 +1,9 @@
 // Thin client for the Xplogent backend: REST helpers + a typed WebSocket wrapper.
 
-// ── Access token (enterprise security) ────────────────────────────────────────
+// ── Signing in ───────────────────────────────────────────────────────────────
+// What is stored is a session token from /auth/login (it starts with "xps_"). A browser
+// that was in use before people had logins may still hold the shared key itself: it is
+// swapped for a session on the next load (upgradeStoredKey).
 const TOKEN_KEY = "xplogent_token";
 const _origFetch = window.fetch.bind(window);
 
@@ -53,11 +56,102 @@ export function wsUrl(path: string): string {
 // so we can test a freshly typed token before storing it. Defaults to the stored
 // token: checking with none made every reload of a token-protected server show the
 // login screen again, even right after a successful login.
-export async function checkAuth(token: string = getToken()): Promise<{ required: boolean; ok: boolean }> {
+export async function checkAuth(token: string = getToken()): Promise<{ required: boolean; ok?: boolean; error?: string }> {
   const headers: Record<string, string> = {};
   if (token) headers["Authorization"] = `Bearer ${token}`;
   try { return await (await _origFetch("/auth/check", { headers })).json(); }
   catch { return { required: false, ok: true }; }
+}
+
+export interface Me {
+  /** open = no sign-in needed here, key = the shared key, user = their own login. */
+  kind: "open" | "key" | "user" | "cli"; id: number | null; username: string; name: string;
+  role: "admin" | "staff"; must_change: boolean;
+}
+export interface MeInfo { user: Me; logins: boolean; key_set: boolean; shared_key: boolean }
+export interface LoginResult { ok: boolean; token?: string; user?: Me; error?: string; code?: string }
+
+export async function getSignInMethods(): Promise<{ logins: boolean; shared_key: boolean }> {
+  try { return await (await _origFetch("/auth/methods")).json(); }
+  catch { return { logins: false, shared_key: true }; }
+}
+
+/** Sign in with a name and password, or the shared key. Stores the session when it worked. */
+export async function signIn(body: { username: string; password: string } | { key: string }): Promise<LoginResult> {
+  try {
+    const r = await _origFetch("/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const out = (await r.json().catch(() => ({}))) as LoginResult;
+    if (r.ok && out.ok && out.token) { setToken(out.token); return out; }
+    return { ok: false, error: out.error || `the server said ${r.status}`, code: out.code };
+  } catch {
+    return { ok: false, error: "the server isn't answering" };
+  }
+}
+
+/** Swap a stored shared key for a session (once, after the update that brought logins). */
+export async function upgradeStoredKey(): Promise<void> {
+  const t = getToken();
+  if (t && !t.startsWith("xps_")) await signIn({ key: t });
+}
+
+export async function getMe(): Promise<MeInfo> {
+  const r = await fetch("/auth/me");
+  if (!r.ok) throw new Error(`the server said ${r.status}`);
+  return r.json();
+}
+export async function signOut(): Promise<void> {
+  try { await _origFetch("/auth/logout", { method: "POST", headers: { Authorization: `Bearer ${getToken()}` } }); } catch { /* offline: forget it here */ }
+  setToken("");
+}
+export const changeMyPassword = (current: string, next: string) =>
+  postJSON<{ ok: boolean; error?: string }>("/auth/password", { current, new: next });
+
+// ── People (admins) ──────────────────────────────────────────────────────────
+export interface Person {
+  id: number; username: string; name: string; role: "admin" | "staff"; active: boolean; must_change: boolean;
+  created_at: number | null; last_login_at: number | null;
+}
+type PersonResult = { ok: boolean; error?: string; user?: Person; password?: string };
+async function sendJSON<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const r = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const out = await r.json().catch(() => ({}));
+  return (r.ok ? out : { ...out, ok: false, error: out?.error || `the server said ${r.status}` }) as T;
+}
+export async function getPeople(): Promise<{ users: Person[]; key_set: boolean; shared_key: boolean }> {
+  const r = await fetch("/users");
+  if (!r.ok) throw new Error(`the server said ${r.status}`);
+  return r.json();
+}
+export const addPerson = (b: { username: string; name: string; role: string; password?: string }) => sendJSON<PersonResult>("POST", "/users", b);
+export const changePerson = (id: number, b: { name?: string; role?: string; active?: boolean }) => sendJSON<PersonResult>("PATCH", `/users/${id}`, b);
+export const resetPersonPassword = (id: number) => sendJSON<PersonResult>("POST", `/users/${id}/password`);
+export const removePerson = (id: number) => sendJSON<PersonResult>("DELETE", `/users/${id}`);
+export const setSharedKey = (on: boolean) => sendJSON<{ ok: boolean; error?: string }>("POST", "/auth/shared-key", { on });
+
+// ── Backups (admins) ─────────────────────────────────────────────────────────
+export interface BackupFile { name: string; kind: "nightly" | "backup" | "before-restore"; size: number; at: number }
+export interface BackupsInfo {
+  nightly: { enabled: boolean; at: string; keep: number; timezone: string; next_at: number; last_ok_at: number;
+    last_error: string; last_try_at: number; last_size: number; last_rows: number; last_file: string };
+  files: BackupFile[]; left_out: { recordings: number; training: number };
+}
+export async function getBackups(): Promise<BackupsInfo> {
+  const r = await fetch("/backups");
+  if (!r.ok) throw new Error(`the server said ${r.status}`);
+  return r.json();
+}
+export const runBackup = () => sendJSON<{ ok: boolean; error?: string; size?: number }>("POST", "/backups/run");
+export const restoreServerBackup = (name: string) =>
+  sendJSON<{ ok: boolean; error?: string; saved_first?: string }>("POST", `/backups/${encodeURIComponent(name)}/restore`);
+/** Download through fetch: a plain link can't send the sign-in, so it answered "unauthorized". */
+export async function downloadFile(url: string, filename: string): Promise<void> {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`the server said ${r.status}`);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob());
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
 }
 
 export interface XplogentEvent {

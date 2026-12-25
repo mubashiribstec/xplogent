@@ -17,7 +17,6 @@ from xplogent.interfaces.api import deps
 from xplogent.interfaces.api.models import (
     RunRequest,
 )
-from xplogent.interfaces.api.security import token_matches
 from xplogent.memory.store import Store
 from xplogent.providers.registry import available_providers
 
@@ -28,17 +27,7 @@ router = APIRouter()
 async def health() -> dict:
     cfg = load_config()
     return {"status": "ok", "model": cfg.model, "providers": available_providers(),
-            "auth": bool(deps.auth_token()), **repo_info.build_info()}
-
-
-@router.get("/auth/check")
-async def auth_check(request: Request) -> dict:
-    """Public: tells the dashboard whether auth is on and whether a token is valid."""
-    token = deps.auth_token()
-    if not token:
-        return {"required": False, "ok": True}
-    ok = token_matches(deps.request_token(request), token)
-    return {"required": True, "ok": ok}
+            "auth": deps.auth_required(), **repo_info.build_info()}
 
 
 @router.get("/status")
@@ -637,6 +626,54 @@ async def backup_restore(request: Request) -> dict:
         return result
     finally:
         os.unlink(tmp_path)  # may hold API keys when the backup included secrets
+
+
+@router.get("/backups")
+async def backups_list() -> dict:
+    """The automatic backup's settings and result, and the backups on this server."""
+    from xplogent.core import backup as backup_mod
+    from xplogent.core import nightly
+
+    return {"nightly": nightly.info(), "files": backup_mod.list_backups(),
+            "left_out": await asyncio.to_thread(backup_mod.left_out)}
+
+
+@router.post("/backups/run")
+async def backups_run():
+    """Make the automatic backup now."""
+    from xplogent.core import nightly
+
+    res = await asyncio.to_thread(nightly.run_now)
+    deps.audit_event("backup_run", target=os.path.basename(res.get("path", "")) or res.get("error", "")[:200],
+                     allowed=res["ok"])
+    if not res["ok"]:
+        return JSONResponse({"ok": False, "error": res["error"]}, status_code=500)
+    return {"ok": True, "size": res["size"], "rows": res["rows"]}
+
+
+@router.get("/backups/{name}")
+async def backups_download(name: str):
+    from fastapi.responses import FileResponse
+
+    from xplogent.core import backup as backup_mod
+    path = backup_mod.find_backup(name)
+    if path is None:
+        return JSONResponse({"error": "no such backup"}, status_code=404)
+    deps.audit_event("backup_download", target=path.name, risk="high")
+    return FileResponse(path, filename=path.name, media_type="application/gzip")
+
+
+@router.post("/backups/{name}/restore")
+async def backups_restore(name: str):
+    """Put a backup from this server back; the current data is saved first."""
+    from xplogent.core import backup as backup_mod
+    path = backup_mod.find_backup(name)
+    if path is None:
+        return JSONResponse({"ok": False, "error": "no such backup"}, status_code=404)
+    deps.audit_event("backup_restore", target=path.name, risk="high")
+    result = await asyncio.to_thread(backup_mod.restore_backup, path)
+    deps.audit_event("backup_restore_result", target=f"{path.name}: ok={result.get('ok')}", risk="high")
+    return result
 
 
 @router.get("/export/knowledge")

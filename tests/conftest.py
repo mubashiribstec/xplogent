@@ -38,6 +38,10 @@ def _isolate_data(tmp_path_factory, monkeypatch):
     # FastAPI's TestClient sends `Host: testserver`; the API's DNS-rebinding guard only
     # accepts localhost names unless told otherwise.
     monkeypatch.setenv("XPLOGENT_ALLOWED_HOSTS", "testserver")
+    # Wrong-key counts live as long as the process: each test starts with none.
+    from xplogent.interfaces.api import throttle
+
+    throttle.reset()
     # No gov.uk download from tests: the bundled bank holidays are used.
     monkeypatch.setenv("XPLOGENT_BANK_HOLIDAYS_URL", "")
 

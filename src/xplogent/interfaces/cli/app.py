@@ -360,27 +360,56 @@ def _setup_check_ollama(model: str) -> None:
 def backup(out: str = typer.Option("", help="Output .tar.gz path (default: ~/.xplogent/backups)."),
            include_secrets: bool = typer.Option(False, help="Also back up API keys (.env).")) -> None:
     """Back up the database, skills, and config to a .tar.gz."""
-    from xplogent.core.backup import create_backup
+    from xplogent.core.backup import BackupError, create_backup
 
-    res = create_backup(out or None, include_secrets=include_secrets)
-    console.print(f"[green]backup written[/] {res['path']} ({res['size']} bytes)")
+    try:
+        res = create_backup(out or None, include_secrets=include_secrets)
+    except (BackupError, OSError) as exc:
+        console.print(f"[red]no backup was made: {exc}[/]")
+        raise typer.Exit(1) from exc
+    console.print(f"[green]backup written and checked[/] {res['path']} ({res['size']} bytes)")
 
 
 @app.command()
-def restore(path: str) -> None:
-    """Restore from a backup .tar.gz (overwrites current data)."""
+def backups() -> None:
+    """List the backups on this server and how the last nightly one went."""
+    from datetime import datetime
+
+    from xplogent.core import nightly
+    from xplogent.core.backup import list_backups
+
+    info = nightly.info()
+    if not info["enabled"]:
+        console.print("[yellow]The nightly backup is off[/] (backup.enabled in the config).")
+    elif info["last_ok_at"]:
+        console.print(f"Nightly at {info['at']} ({info['timezone']}), {info['keep']} kept. Last good one: "
+                      f"{datetime.fromtimestamp(info['last_ok_at']):%d %b %Y %H:%M}, {info['last_rows']} rows checked.")
+    else:
+        console.print(f"Nightly at {info['at']} ({info['timezone']}), {info['keep']} kept. None made yet.")
+    if info["last_error"]:
+        console.print(f"[red]The last try failed: {info['last_error']}[/]")
+    for b in list_backups():
+        console.print(f"{b['name']}  {b['size'] / 1e6:.1f} MB", highlight=False)
+
+
+@app.command()
+def restore(path: str = typer.Argument(..., help="A backup file, the name of one on this server, or 'latest' "
+                                                "(the newest nightly).")) -> None:
+    """Restore from a backup .tar.gz (the current data is saved first, then replaced)."""
     import tarfile
 
-    from xplogent.core.backup import restore_backup
+    from xplogent.core.backup import find_backup, restore_backup
 
     try:
-        res = restore_backup(path)
+        res = restore_backup(find_backup(path) or path)
     except (tarfile.ReadError, OSError, EOFError) as exc:
         console.print(f"[red]could not read {path}: {exc}[/] "
                       "(is it an Xplogent backup .tar.gz?)")
         raise typer.Exit(1) from exc
     if res["ok"]:
-        console.print("[green]restored[/] — restart the server to use the restored data.")
+        console.print("[green]restored[/] — restart the server to use the restored data. Everyone signs in again.")
+        if res.get("saved_first"):
+            console.print(f"What was here before is saved as {res['saved_first']}.")
     else:
         console.print(f"[red]{res.get('error')}[/]")
         raise typer.Exit(1)
@@ -398,10 +427,12 @@ app.add_typer(skills_app, name="skills")
 app.add_typer(knowledge_app, name="knowledge")
 app.add_typer(docs_app, name="docs")
 
+from xplogent.interfaces.cli.user_cmds import users_app  # noqa: E402
 from xplogent.interfaces.cli.voip_cmds import dial as _dial  # noqa: E402
 from xplogent.interfaces.cli.voip_cmds import voip_app  # noqa: E402
 
 app.add_typer(voip_app, name="voip")
+app.add_typer(users_app, name="users")
 app.command(name="dial")(_dial)
 
 
