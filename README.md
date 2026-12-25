@@ -41,8 +41,9 @@ token, starts Xplogent and prints the address and token. Then manage it with:
 ```bash
 xplogent-docker status        # health + address
 xplogent-docker update        # backup, pull the new image, restart
-xplogent-docker backup        # backup to /opt/xplogent-docker/backups
-xplogent-docker token         # show the token (--rotate for a new one)
+xplogent-docker backup        # backup to /opt/xplogent-docker/backups (a nightly one runs by itself)
+xplogent-docker users list    # people's logins (made in Settings → People)
+xplogent-docker token         # show the shared key (--rotate for a new one)
 xplogent-docker help          # logs, restore, https <domain>, local, speech on|off, ...
 ```
 
@@ -74,7 +75,8 @@ xplogent up                   # opens the dashboard in your browser
 |---|---|
 | **Providers** | Ollama (local, or your own server with a bearer token), OpenAI, Anthropic, Gemini, OpenRouter (200+ models) — switch with one config value |
 | **Token & cost** | Real token usage, a context-window gauge, and a live cost estimate in the chat |
-| **Backup** | One-click `.tar.gz` backup/restore and JSON export/import of skills + memory |
+| **People** | A login for each person (admin or staff), limits on wrong tries, and names in the audit log |
+| **Backup** | A checked nightly backup, one-click restore, and JSON export/import of skills + memory |
 | **Memory** | SQLite + local embeddings; short-term, long-term, and episodic recall |
 | **Self-improvement** | Reflects after tasks, consolidates memory, auto-creates & reuses skills |
 | **Agent rights** | Role profiles: allowed tools, risk policy, filesystem path scope, network |

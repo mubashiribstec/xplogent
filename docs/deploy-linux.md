@@ -71,8 +71,10 @@ model is set in Settings → Backup model.
 | `xplogent-docker logs [-f] [service]` | logs (default service: xplogent) |
 | `xplogent-docker update` | backup, refresh the deploy files, pull the new image, restart (rolls the files back if the pull fails) |
 | `xplogent-docker backup` | consistent backup incl. encrypted API keys into `/opt/xplogent-docker/backups` (newest 10 kept) |
-| `xplogent-docker restore FILE` | restore a backup (overwrites current data) |
-| `xplogent-docker token [--rotate]` | show the access token, or replace it (the old one stops working) |
+| `xplogent-docker backups` | list the backups, and how the last nightly one went |
+| `xplogent-docker restore FILE \| latest` | restore a backup, or the newest nightly one (checked first; the current data is saved, then replaced) |
+| `xplogent-docker users …` | people's logins: `list`, `add NAME [--admin]`, `reset-password NAME`, `remove NAME`, `shared-key on\|off` |
+| `xplogent-docker token [--rotate]` | show the shared access key, or replace it (the old one stops working) |
 | `xplogent-docker config` | edit `.env` in your editor, then apply |
 | `xplogent-docker https DOMAIN [--force]` | switch to HTTPS with a free Let's Encrypt certificate: checks DNS and ports first, waits for the certificate, says why if it fails, and sets the phone agent's public address |
 | `xplogent-docker local [--lan]` | switch to no-domain mode |
@@ -269,8 +271,9 @@ Caddy forwards WebSockets automatically, which the call audio stream needs.
 ## Security: read this
 
 - **The dashboard agent can run shell commands and Python, and control files** (inside the
-  container with Docker; on the host with systemd). Anyone with the access token controls it.
-  Keep the token secret and serve it over HTTPS. The deployment files make the token mandatory.
+  container with Docker; on the host with systemd). An admin login, or the shared access token,
+  controls it. Give each person their own login (Settings → People), then switch the shared
+  token off there. Until then, keep the token secret and serve it over HTTPS. The deployment files make the token mandatory.
   To **rotate** it: `xplogent-docker token --rotate`, or change `XPLOGENT_AUTH_TOKEN` in
   `/etc/xplogent/xplogent.env` and restart (the env variable overrides `xplogent token`).
 - `.env` (Docker) and `/etc/xplogent/xplogent.env` (systemd) hold your API keys and token and are
@@ -281,7 +284,8 @@ Caddy forwards WebSockets automatically, which the call audio stream needs.
   SSH (so shell/python run in a container), disable tool groups you don't need, and tighten the
   approval policy (`safety.policy`). The phone agent itself uses only a small fixed tool set
   (log outcome, callback, transfer, lookup, end call) and cannot run commands.
-- Back up the data directory (database, skills, secrets, key file) together; secrets are useless
+- A nightly backup runs by itself (Settings → Backups; guide: People and backups). It is on the
+  same disk, so copy one elsewhere now and then. By hand: back up the data directory (database, skills, secrets, key file) together; secrets are useless
   without the key file next to them, and the key file is useless without being kept private.
 - The carrier webhook is public by necessity and is protected by its secret path; use a long
   random secret and regenerate it if exposed.

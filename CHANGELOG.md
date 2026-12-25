@@ -5,7 +5,26 @@ All notable changes to Xplogent. Format follows
 
 ## [Unreleased]
 
+### Added
+- **People's own logins** (Settings → People, `xplogent users`): admin or staff, temporary
+  passwords, sign-out, and the person's name in the audit log. Staff use the phone agent;
+  settings, API keys, Chat, people and backups are for admins.
+- **Limits on wrong tries** for passwords and the shared key (guide: People and backups).
+- **A nightly backup**, on by default: 02:30 UK time, read back and checked, newest 14 kept
+  (`backup:` in the config). Settings → Backups lists, makes, downloads and restores them;
+  `xplogent-docker backups` and `restore latest` do it on the server.
+
 ### Changed
+- **The shared access key still works after updating**, and makes the first admin. An admin
+  can switch it off for the dashboard; it comes back by itself if no admin is left.
+- **Backups now include** the call playbook, persona files, logo and CRM delivery log, which
+  were left out. A restore checks the file first, saves the current data, and signs everyone out.
+
+### Fixed
+- **Download backup** answered "unauthorized" on every server with an access key: the link
+  couldn't send the key.
+
+### Changed (CRM)
 - **CRM link: clearer when the CRM has no Xplogent AI user.** The CRM now refuses its candidate
   queue as well as call summaries without that user (503 `ai_user_missing`). Settings → CRM and
   the campaign preview now say to run `php artisan xplogent:make-ai-user` and set

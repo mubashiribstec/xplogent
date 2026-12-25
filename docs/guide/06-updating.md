@@ -29,7 +29,11 @@ running. To stay on a specific version, set
 use `:latest` to follow every release again.
 
 Backups before risky changes: `xplogent-docker backup` (restore with
-`xplogent-docker restore <file>`).
+`xplogent-docker restore <file>`). A nightly one also runs by itself: see
+**People and backups**.
+
+**Updating to the version with logins:** your shared key works as before. Sign in with it,
+then make your own login under Settings → People.
 
 ## systemd installs
 

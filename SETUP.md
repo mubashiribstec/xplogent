@@ -128,7 +128,7 @@ do-not-call list and calling-hours window; every greeting discloses the AI.
 | Chat fails / "local model isn't answering" banner | Your Ollama server isn't reachable or the model isn't pulled there → check it in Settings → Ollama servers, `ollama pull <model>` on that machine, or switch provider in Settings. `xplogent doctor` pinpoints it. |
 | Dashboard says "Backend unreachable" or the status dot stays red | The server isn't running, or (older installs) a malformed Ollama URL made `/status` fail → check the address in Settings → Ollama server is a valid `http://host:port`. |
 | "Dashboard not built yet" (API works) | The web build is missing → `cd web && npm install && npm run build`. pipx installs: re-run `install.sh` (it copies the build into the pipx env). Docker: set `XPLOGENT_WEB_DIR` or rebuild the image. |
-| 401 / login loop | Access token mismatch → the token is in `~/.xplogent/.env` (`XPLOGENT_AUTH_TOKEN`); `xplogent-docker token` on Docker installs. |
+| 401 / login loop | Access token mismatch, or the shared key was switched off (sign in with your own login) → the token is in `~/.xplogent/.env` (`XPLOGENT_AUTH_TOKEN`); `xplogent-docker token` on Docker installs. |
 | Port 8765 already in use | Something else (or an old Xplogent) holds it → `xplogent status`, `xplogent stop`, or serve on another port: `xplogent serve --port 8766`. |
 | Chats work but memory feels dumb | No embedding model is set, so memory uses keyword search → set `embedding_model` (e.g. `openai:text-embedding-3-small`, or `ollama:nomic-embed-text@<your server>`). |
 | Calls: no audio / one-way audio | NAT: the PBX extension needs `rtp_symmetric`, `force_rport`, `rewrite_contact` on; check the readiness list in the Calls view and [docs/voip.md](docs/voip.md). |
@@ -140,7 +140,7 @@ do-not-call list and calling-hours window; every greeting discloses the AI.
 - **Desktop:** `xplogent service uninstall` (if installed), then
   `pipx uninstall xplogent` (or delete the checkout/`.venv`). Your data is in
   `~/.xplogent/` — delete that folder to remove everything, or keep it for a
-  future install. Take a backup first (Settings → Backup) if in doubt.
+  future install. Take a backup first (Settings → Backups) if in doubt.
 - **Docker:** `xplogent-docker uninstall` (keeps data unless you confirm
   deletion).
 - **systemd (deploy script):** `sudo systemctl disable --now xplogent` and

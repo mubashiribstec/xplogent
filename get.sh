@@ -387,6 +387,7 @@ echo
 echo "  Open:          $url"
 echo "  Access token:  $token"
 echo "                 (shown again any time with: xplogent-docker token)"
+echo "                 Sign in with it, then make your own login: Settings -> People"
 echo
 echo "  Manage:        xplogent-docker status | logs | update | backup | token --rotate | help"
 echo "  Settings:      $ENV_FILE  (then: xplogent-docker restart)"

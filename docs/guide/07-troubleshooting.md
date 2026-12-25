@@ -15,6 +15,10 @@ Over the API there's no human to approve `confirm`-tier actions, so they are
 blocked by default. Either lower the risk policy for that tier in **Settings
 → Safety**, or use a role whose policy is `auto` for it.
 
+## "Too many wrong tries", or a forgotten password
+Wait 15 minutes, or on the server run `sudo xplogent-docker users reset-password NAME`.
+See **People and backups**.
+
 ## Ollama errors / no response
 Xplogent doesn't run Ollama; it talks to your Ollama server. Make sure it is running and
 reachable from Xplogent (Settings → Ollama servers → Test), and that the model is pulled on
