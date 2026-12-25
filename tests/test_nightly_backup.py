@@ -237,7 +237,9 @@ class Server:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         self.env = {**os.environ, "XPLOGENT_HOME": str(home), "XPLOGENT_AUTH_TOKEN": key, "XPLOGENT_BEHIND_PROXY": "1",
-                    "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring", "XPLOGENT_BANK_HOLIDAYS_URL": ""}
+                    "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring", "XPLOGENT_BANK_HOLIDAYS_URL": "",
+                    "PYTHONUTF8": "1"}                      # Windows: output to a file is not UTF-8 by default
+        self.log = home.with_name(f"{home.name}.log")
         self.proc: subprocess.Popen | None = None
 
     def cli(self, *args: str) -> str:
@@ -247,15 +249,16 @@ class Server:
         return res.stdout
 
     def __enter__(self) -> Server:
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "xplogent.interfaces.cli.app", "up", "--no-browser", "--port", str(self.port)],
-            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(self.log, "wb") as log:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-m", "xplogent.interfaces.cli.app", "up", "--no-browser", "--port", str(self.port)],
+                env=self.env, stdout=log, stderr=subprocess.STDOUT)
         for _ in range(240):
             try:
                 self("GET", "/health")
                 return self
             except (OSError, urllib.error.URLError):
-                assert self.proc.poll() is None, "the server stopped"
+                assert self.proc.poll() is None, self.log.read_text(errors="replace")[-3000:]
                 time.sleep(0.25)
         raise AssertionError("the server didn't start")
 

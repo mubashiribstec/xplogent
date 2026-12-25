@@ -221,7 +221,7 @@ def allowed(access: Access, method: str, path: str) -> Access:
     who = access.identity
     if who is None:
         return access
-    if who.must_change and not path.startswith("/auth/"):
+    if who.must_change and path not in ("/auth/me", "/auth/password", "/auth/logout"):
         return Access(status=403, code="change_password", error="choose your own password first")
     if not who.is_admin and not permissions.staff_may(method, path):
         return Access(status=403, code="admin_only", error="only an admin can do this")

@@ -167,6 +167,16 @@ def test_staff_use_the_phone_agent_but_not_the_admin_side(client):
         assert r.status_code == 403 and r.json()["code"] == "admin_only", path
 
 
+def test_spelling_a_path_differently_doesnt_get_staff_past_the_limits(client):
+    mine = owner(client)
+    token = staff(client, mine)
+    for path in ("/voip/%73ip/settings", "/voip/sip%2Fsettings", "/voip/sip/settings/", "/%62ackup", "/voip/../users",
+                 "/voip/..%2Fusers", "//users"):
+        r = client.get(path, headers=bearer(token)) if "ackup" in path or "users" in path \
+            else client.post(path, json={}, headers=bearer(token), follow_redirects=False)
+        assert r.status_code in (403, 404, 405), (path, r.status_code)
+
+
 def test_staff_dont_see_the_carrier_secret(client):
     from xplogent.core.config import save_user_config
 
